@@ -171,4 +171,47 @@ SELECT pgaudix.disable('public.test_gap_name', drop_data := true);
 (1 row)
 
 DROP TABLE public.test_gap_name;
+-- ============================================================
+-- ignore_columns: virtual generated columns are never compared (they hold
+-- no stored value, and their audit column stays NULL); stored ones are
+-- ============================================================
+CREATE TABLE public.test_virt_ign (
+    id int,
+    a  int,
+    vv int GENERATED ALWAYS AS (a * 10) VIRTUAL,
+    sv int GENERATED ALWAYS AS (a * 100) STORED,
+    b  int
+);
+SELECT pgaudix.enable('public.test_virt_ign', NULL, '{a, vv}');
+ enable 
+--------
+ 
+(1 row)
+
+INSERT INTO public.test_virt_ign (id, a, b) VALUES (1, 1, 1);
+UPDATE public.test_virt_ign SET b = 1;   -- nothing changed: skipped
+UPDATE public.test_virt_ign SET a = 2;   -- sv (stored, compared) changes: recorded
+SELECT pgaudix.set_ignore_columns('public.test_virt_ign', '{a, sv}');
+ set_ignore_columns 
+--------------------
+ 
+(1 row)
+
+UPDATE public.test_virt_ign SET a = 3;   -- vv changes but is never compared: skipped
+UPDATE public.test_virt_ign SET b = 2;   -- recorded
+SELECT audit_operation, id, a, vv, sv, b FROM public.test_virt_ign_audit ORDER BY audit_id;
+ audit_operation | id | a | vv | sv  | b 
+-----------------+----+---+----+-----+---
+ I               |  1 | 1 |    | 100 | 1
+ U               |  1 | 2 |    | 200 | 1
+ U               |  1 | 3 |    | 300 | 2
+(3 rows)
+
+SELECT pgaudix.disable('public.test_virt_ign', drop_data := true);
+ disable 
+---------
+ 
+(1 row)
+
+DROP TABLE public.test_virt_ign;
 DROP EXTENSION pgaudix;

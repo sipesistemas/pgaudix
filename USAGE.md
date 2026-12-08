@@ -12,6 +12,8 @@ To let a non-superuser role manage auditing of its own tables:
 GRANT USAGE ON SCHEMA pgaudix TO app_admin;
 GRANT EXECUTE ON FUNCTION pgaudix.enable(regclass),
                           pgaudix.enable(regclass, name),
+                          pgaudix.enable(regclass, name, name[]),
+                          pgaudix.set_ignore_columns(regclass, name[]),
                           pgaudix.disable(regclass, boolean),
                           pgaudix.status() TO app_admin;
 ```
@@ -28,10 +30,30 @@ To keep the audit table in a schema of its own (it must exist; non-superusers ne
 SELECT pgaudix.enable('my_table', audit_schema := 'audit');   -- audit.my_table_audit
 ```
 
+## Skip UPDATEs that change nothing that matters
+
+```sql
+-- Do not record UPDATEs that change only these columns
+SELECT pgaudix.enable('my_table', NULL, '{updated_at, updated_by}');
+-- or, on a table already audited
+SELECT pgaudix.set_ignore_columns('my_table', '{updated_at, updated_by}');
+
+-- Do not record UPDATEs that change no column at all
+SELECT pgaudix.set_ignore_columns('my_table', '{}');
+
+-- Record every UPDATE again (the default)
+SELECT pgaudix.set_ignore_columns('my_table', NULL);
+
+-- Current setting
+SELECT source_table, ignore_columns FROM pgaudix.monitored_tables;
+```
+
+Values are compared byte for byte; `NULL` -> value and value -> `NULL` count as changes. INSERT, DELETE and TRUNCATE are always recorded. A recorded UPDATE stores the whole row, ignored columns included.
+
 ## Upgrade
 
 ```sql
-ALTER EXTENSION pgaudix UPDATE TO '1.1.0';
+ALTER EXTENSION pgaudix UPDATE TO '1.2.0';
 ```
 
 ## Disable auditing
@@ -105,4 +127,4 @@ WHERE audit_app_user_ip = '203.0.113.7';
 | `D`               | DELETE   | Old values           |
 | `T`               | TRUNCATE | NULLs (no row data)  |
 
-> The "before" values of any UPDATE are the previous audit row for that record.
+> The "before" values of any UPDATE are the previous audit row for that record (for the compared columns, when an UPDATE filter is set).
