@@ -136,7 +136,7 @@ SELECT proname, proconfig
 FROM pg_proc p
 JOIN pg_namespace n ON p.pronamespace = n.oid
 WHERE n.nspname = 'pgaudix'
-  AND p.proname IN ('enable', 'disable', 'ddl_sync', 'truncate_trigger', 'audit_trigger')
+  AND p.proname IN ('enable', 'disable', 'set_ignore_columns', 'ddl_sync', 'truncate_trigger', 'audit_trigger')
   AND proconfig::text LIKE '%search_path%'
 ORDER BY proname;
 
@@ -564,7 +564,7 @@ DROP TABLE public.test_gaps;
 -- so a future GRANT TRUNCATE TO PUBLIC is reset on re-enable.
 SELECT prosrc LIKE '%REVOKE INSERT, UPDATE, DELETE, TRUNCATE%' AS revoke_includes_truncate
 FROM pg_proc
-WHERE proname = 'enable' AND pronamespace = 'pgaudix'::regnamespace AND pronargs = 2;
+WHERE proname = 'enable' AND pronamespace = 'pgaudix'::regnamespace AND pronargs = 3;
 
 -- ============================================================
 -- Test 29: A4 — v_offset NULL is detected and reported
@@ -2317,6 +2317,382 @@ SELECT pgaudix.disable('public.test_hand_f', drop_data := true);
 SELECT pgaudix.disable('public.test_hand_p', drop_data := true);
 DROP TABLE public.test_hand_f, public.test_hand_p;
 DROP SCHEMA test_hand, test_hand_aud;
+
+-- ============================================================
+-- Test 82: ignore_columns skips UPDATEs that change only ignored columns
+-- ============================================================
+-- The Sipe case: an ORM writes every column on each save and always bumps
+-- updated_at / updated_by, so most UPDATEs change nothing else.
+CREATE TABLE public.test_ign (
+    id         int PRIMARY KEY,
+    name       text,
+    qty        int,
+    updated_at timestamptz,
+    updated_by int
+);
+SELECT pgaudix.enable('public.test_ign', NULL, '{updated_at, updated_by}');
+SELECT source_table, ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign';
+
+INSERT INTO public.test_ign VALUES (1, 'a', 10, '2026-01-01', 7);
+-- 1: only ignored columns changed -> not recorded
+UPDATE public.test_ign SET updated_at = '2026-01-02', updated_by = 8 WHERE id = 1;
+-- 2: every column assigned, nothing really changed except updated_at -> not recorded
+UPDATE public.test_ign SET name = 'a', qty = 10, updated_at = '2026-01-03', updated_by = 8 WHERE id = 1;
+-- 3: identical UPDATE -> not recorded
+UPDATE public.test_ign SET name = name WHERE id = 1;
+-- 4: a compared column changed (with ignored ones) -> recorded with all new values
+UPDATE public.test_ign SET name = 'b', updated_at = '2026-01-04' WHERE id = 1;
+-- 5: value -> NULL on a compared column -> recorded
+UPDATE public.test_ign SET qty = NULL, updated_at = '2026-01-05' WHERE id = 1;
+-- 6: NULL -> NULL -> not recorded
+UPDATE public.test_ign SET qty = NULL, updated_at = '2026-01-06' WHERE id = 1;
+-- 7: NULL -> value -> recorded
+UPDATE public.test_ign SET qty = 0, updated_at = '2026-01-07' WHERE id = 1;
+-- 8: NULL -> value and value -> NULL on ignored columns -> not recorded
+UPDATE public.test_ign SET updated_at = NULL, updated_by = NULL WHERE id = 1;
+UPDATE public.test_ign SET updated_at = '2026-01-09' WHERE id = 1;
+DELETE FROM public.test_ign WHERE id = 1;
+
+SELECT audit_operation, id, name, qty, updated_at::date, updated_by
+FROM public.test_ign_audit ORDER BY audit_id;
+
+-- Multi-row UPDATE: only the rows whose compared columns changed
+INSERT INTO public.test_ign VALUES (1, 'a', 1, NULL, NULL), (2, 'b', 2, NULL, NULL), (3, 'c', 3, NULL, NULL);
+TRUNCATE public.test_ign_audit;
+UPDATE public.test_ign SET qty = CASE id WHEN 2 THEN 20 ELSE qty END, updated_at = '2026-02-01';
+SELECT audit_operation, id, qty FROM public.test_ign_audit ORDER BY audit_id;
+
+-- ============================================================
+-- Test 83: the default records every UPDATE; '{}' skips only no-op UPDATEs
+-- ============================================================
+CREATE TABLE public.test_ign_noop (id int PRIMARY KEY, v text, n numeric, j jsonb);
+SELECT pgaudix.enable('public.test_ign_noop');
+SELECT ignore_columns IS NULL AS filter_off FROM pgaudix.monitored_tables WHERE source_table = 'test_ign_noop';
+INSERT INTO public.test_ign_noop VALUES (1, 'x', 1.0, '{"a": 1}');
+UPDATE public.test_ign_noop SET v = v;
+SELECT count(*) AS u_rows_without_filter FROM public.test_ign_noop_audit WHERE audit_operation = 'U';
+
+SELECT pgaudix.set_ignore_columns('public.test_ign_noop', '{}');
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign_noop';
+TRUNCATE public.test_ign_noop_audit;
+UPDATE public.test_ign_noop SET v = 'x', n = 1.0, j = '{"a":1}';   -- same values
+UPDATE public.test_ign_noop SET v = NULL;                          -- value -> NULL
+UPDATE public.test_ign_noop SET v = NULL;                          -- NULL -> NULL
+UPDATE public.test_ign_noop SET v = 'y';                           -- NULL -> value
+-- The comparison is binary, not the type's "=": 1.0 = 1.00 but the stored
+-- value (and its text form) changed, so it is recorded
+UPDATE public.test_ign_noop SET n = 1.00;
+-- jsonb normalizes its input: same value, not recorded
+UPDATE public.test_ign_noop SET j = '{ "a" : 1 }';
+SELECT audit_operation, v, n, j FROM public.test_ign_noop_audit ORDER BY audit_id;
+
+-- Back to NULL: every UPDATE recorded again
+SELECT pgaudix.set_ignore_columns('public.test_ign_noop', NULL);
+TRUNCATE public.test_ign_noop_audit;
+UPDATE public.test_ign_noop SET v = v;
+SELECT count(*) AS u_rows_filter_off_again FROM public.test_ign_noop_audit;
+
+SELECT pgaudix.disable('public.test_ign_noop', drop_data := true);
+DROP TABLE public.test_ign_noop;
+
+-- ============================================================
+-- Test 84: ignore_columns is validated and normalized
+-- ============================================================
+CREATE TABLE public.test_ign_val (a int, b int, c int);
+SELECT pgaudix.enable('public.test_ign_val', NULL, '{nope}');
+SELECT pgaudix.enable('public.test_ign_val', NULL, ARRAY['a', NULL]::name[]);
+SELECT pgaudix.enable('public.test_ign_val', NULL, '{ctid}');
+SELECT pgaudix.enable('public.test_ign_val', NULL, '{{a, b}}');
+SELECT count(*) AS not_enabled FROM pgaudix.monitored_tables WHERE source_table = 'test_ign_val';
+SELECT to_regclass('public.test_ign_val_audit') IS NULL AS no_audit_table;
+-- Duplicates removed, column order kept
+SELECT pgaudix.enable(target_table => 'public.test_ign_val', audit_schema => NULL,
+                      ignore_columns => '{c, a, c}');
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign_val';
+SELECT pgaudix.set_ignore_columns('public.test_ign_val', '{nope}');
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign_val';
+-- Every column ignored: no UPDATE is recorded, INSERT / DELETE still are
+SELECT pgaudix.set_ignore_columns('public.test_ign_val', '{a, b, c}');
+INSERT INTO public.test_ign_val VALUES (1, 2, 3);
+UPDATE public.test_ign_val SET a = 10, b = 20, c = 30;
+DELETE FROM public.test_ign_val;
+SELECT audit_operation, a, b, c FROM public.test_ign_val_audit ORDER BY audit_id;
+-- Not monitored
+CREATE TABLE public.test_ign_unmon (a int);
+SELECT pgaudix.set_ignore_columns('public.test_ign_unmon', '{a}');
+DROP TABLE public.test_ign_unmon;
+
+-- Only the table owner (or a superuser) may change the filter
+CREATE ROLE pgaudix_test_ign_other;
+GRANT USAGE ON SCHEMA pgaudix TO pgaudix_test_ign_other;
+SET ROLE pgaudix_test_ign_other;
+SELECT pgaudix.set_ignore_columns('public.test_ign_val', NULL);
+RESET ROLE;
+GRANT EXECUTE ON FUNCTION pgaudix.set_ignore_columns(regclass, name[]) TO pgaudix_test_ign_other;
+SET ROLE pgaudix_test_ign_other;
+SELECT pgaudix.set_ignore_columns('public.test_ign_val', NULL);
+RESET ROLE;
+ALTER TABLE public.test_ign_val OWNER TO pgaudix_test_ign_other;
+SET ROLE pgaudix_test_ign_other;
+SELECT pgaudix.set_ignore_columns('public.test_ign_val', NULL);
+RESET ROLE;
+SELECT ignore_columns IS NULL AS filter_off FROM pgaudix.monitored_tables WHERE source_table = 'test_ign_val';
+SELECT has_function_privilege('public', 'pgaudix.set_ignore_columns(regclass, name[])', 'EXECUTE') AS public_set,
+       has_function_privilege('public', 'pgaudix.enable(regclass, name, name[])', 'EXECUTE') AS public_enable;
+
+SELECT pgaudix.disable('public.test_ign_val', drop_data := true);
+DROP TABLE public.test_ign_val;
+REVOKE ALL ON FUNCTION pgaudix.set_ignore_columns(regclass, name[]) FROM pgaudix_test_ign_other;
+REVOKE ALL ON SCHEMA pgaudix FROM pgaudix_test_ign_other;
+DROP ROLE pgaudix_test_ign_other;
+
+-- ============================================================
+-- Test 85: set_ignore_columns() takes effect at once and rolls back
+-- ============================================================
+-- The filter is cached with the plan; set_ignore_columns() invalidates it.
+-- Verified ad hoc with dblink (pg_regress drives a single session):
+--  * another session picks up a committed change, also inside a REPEATABLE
+--    READ transaction that rebuilds its entry (the registry is read with the
+--    latest snapshot);
+--  * an invalidation that arrives while a backend is building its entry (it
+--    read the registry, then waited for a lock on the audit table while
+--    set_ignore_columns() committed) is not lost: the next UPDATE rebuilds;
+--  * set_ignore_columns() in a REPEATABLE READ transaction rejects a column
+--    renamed by a transaction that committed after its snapshot;
+--  * enable() with a filter does not deadlock against set_ignore_columns()
+--    followed by an ALTER TABLE of the table being enabled.
+--  * DDL sync re-reads the list under a row lock: an ALTER in a REPEATABLE
+--    READ transaction whose snapshot predates a committed
+--    set_ignore_columns() fails with a serialization error instead of
+--    leaving a dropped / renamed name in the list; READ COMMITTED updates
+--    the committed list.
+INSERT INTO public.test_ign VALUES (4, 'd', 4, NULL, NULL);
+TRUNCATE public.test_ign_audit;
+UPDATE public.test_ign SET updated_at = '2026-03-01' WHERE id = 4;   -- cached: skipped
+BEGIN;
+SELECT pgaudix.set_ignore_columns('public.test_ign', '{updated_by}');
+UPDATE public.test_ign SET updated_at = '2026-03-02' WHERE id = 4;   -- recorded
+ROLLBACK;
+UPDATE public.test_ign SET updated_at = '2026-03-03' WHERE id = 4;   -- skipped again
+SELECT audit_operation, id, updated_at::date FROM public.test_ign_audit ORDER BY audit_id;
+
+-- ============================================================
+-- Test 86: DDL sync keeps ignore_columns in step
+-- ============================================================
+TRUNCATE public.test_ign_audit;
+-- RENAME COLUMN: still ignored under the new name
+ALTER TABLE public.test_ign RENAME COLUMN updated_at TO changed_at;
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign';
+UPDATE public.test_ign SET changed_at = '2026-04-01' WHERE id = 4;    -- skipped
+-- Swapping two names (one ignored, one not) keeps each column's role
+ALTER TABLE public.test_ign RENAME COLUMN name TO tmp;
+ALTER TABLE public.test_ign RENAME COLUMN updated_by TO name;
+ALTER TABLE public.test_ign RENAME COLUMN tmp TO updated_by;
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign';
+UPDATE public.test_ign SET name = 99 WHERE id = 4;                    -- ignored (was updated_by)
+UPDATE public.test_ign SET updated_by = 'e' WHERE id = 4;             -- recorded (was name)
+-- Type change of an ignored column: still ignored
+ALTER TABLE public.test_ign ALTER COLUMN name TYPE bigint;
+UPDATE public.test_ign SET name = 100 WHERE id = 4;                   -- skipped
+-- RENAME TABLE (new trigger argument): the filter follows
+ALTER TABLE public.test_ign RENAME TO test_ign2;
+SELECT source_table, ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign2';
+UPDATE public.test_ign2 SET changed_at = '2026-04-02' WHERE id = 4;   -- skipped
+-- DROP COLUMN: leaves the list; a column re-added with that name is compared
+ALTER TABLE public.test_ign2 DROP COLUMN name;
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign2';
+ALTER TABLE public.test_ign2 ADD COLUMN name bigint;
+UPDATE public.test_ign2 SET name = 1 WHERE id = 4;                    -- recorded
+-- Dropping the last ignored column leaves '{}': no-op UPDATEs stay filtered
+ALTER TABLE public.test_ign2 DROP COLUMN changed_at;
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign2';
+UPDATE public.test_ign2 SET qty = qty WHERE id = 4;                   -- skipped
+UPDATE public.test_ign2 SET qty = 5 WHERE id = 4;                     -- recorded
+SELECT audit_operation, id, updated_by, qty, name FROM public.test_ign2_audit ORDER BY audit_id;
+
+SELECT pgaudix.disable('public.test_ign2', drop_data := true);
+DROP TABLE public.test_ign2;
+
+-- ============================================================
+-- Test 87: TOASTed and compressed values are compared by content
+-- ============================================================
+CREATE TABLE public.test_ign_toast (id int PRIMARY KEY, big text, small text, b bytea, touched int);
+ALTER TABLE public.test_ign_toast ALTER COLUMN b SET STORAGE EXTERNAL;
+SELECT pgaudix.enable('public.test_ign_toast', NULL, '{touched}');
+-- big: incompressible, stored out of line; small: short varlena header;
+-- b: out of line, uncompressed
+INSERT INTO public.test_ign_toast
+SELECT 1, string_agg(md5(g::text), ''), 'tiny', decode(repeat('ab', 5000), 'hex'), 0
+FROM generate_series(1, 2000) g;
+SELECT pg_relation_size(reltoastrelid) > 0 AS stored_out_of_line FROM pg_class WHERE oid = 'public.test_ign_toast'::regclass;
+TRUNCATE public.test_ign_toast_audit;
+-- untouched TOAST columns (same pointer)
+UPDATE public.test_ign_toast SET touched = 1;
+-- same content written again (new TOAST value, fetched and compared)
+UPDATE public.test_ign_toast SET big = (SELECT string_agg(md5(g::text), '') FROM generate_series(1, 2000) g),
+                                small = 'tin' || 'y', b = decode(repeat('ab', 5000), 'hex'), touched = 2;
+-- compressible value replaced by the same value
+UPDATE public.test_ign_toast SET big = repeat('x', 100000), touched = 3;
+UPDATE public.test_ign_toast SET big = repeat('x', 100000), touched = 4;
+-- last byte differs
+UPDATE public.test_ign_toast SET big = repeat('x', 99999) || 'y', touched = 5;
+UPDATE public.test_ign_toast SET b = decode(repeat('ab', 4999) || 'ac', 'hex'), touched = 6;
+SELECT audit_operation, touched, octet_length(big) AS big_len, right(big, 1) AS big_last,
+       right(encode(b, 'hex'), 2) AS b_last
+FROM public.test_ign_toast_audit ORDER BY audit_id;
+SELECT pgaudix.disable('public.test_ign_toast', drop_data := true);
+DROP TABLE public.test_ign_toast;
+
+-- ============================================================
+-- Test 88: other types, domains and a pinned audit schema
+-- ============================================================
+CREATE DOMAIN public.test_ign_dom AS text CHECK (VALUE <> '');
+CREATE SCHEMA test_ign_aud;
+CREATE TABLE public.test_ign_types (
+    id int, f float8, a int[], d public.test_ign_dom, c char(3), t timestamptz, u uuid, x int
+);
+SELECT pgaudix.enable('public.test_ign_types', 'test_ign_aud', '{x}');
+INSERT INTO public.test_ign_types
+VALUES (1, 1.5, '{1,2}', 'dom', 'ab', '2026-01-01', '00000000-0000-0000-0000-000000000001', 0);
+UPDATE public.test_ign_types SET f = 1.5, a = '{1,2}', d = 'dom', c = 'ab ', t = '2026-01-01',
+                                u = '00000000-0000-0000-0000-000000000001', x = 1;   -- skipped
+UPDATE public.test_ign_types SET a = '{1,2,NULL}', x = 2;                          -- recorded
+UPDATE public.test_ign_types SET f = 'NaN', x = 3;                                 -- recorded
+UPDATE public.test_ign_types SET f = 'NaN', x = 4;                                 -- skipped
+UPDATE public.test_ign_types SET d = 'dom2', x = 5;                                -- recorded
+SELECT audit_operation, f, a, d, x FROM test_ign_aud.test_ign_types_audit ORDER BY audit_id;
+SELECT pgaudix.disable('public.test_ign_types', drop_data := true);
+DROP TABLE public.test_ign_types;
+DROP DOMAIN public.test_ign_dom;
+DROP SCHEMA test_ign_aud;
+
+-- ============================================================
+-- Test 89: a nested UPDATE fired from an audit INSERT honours the filter
+-- ============================================================
+-- A user trigger on the audit table updates the audited source: the nested
+-- trigger call finds the cached plan in use and works on a private copy,
+-- which must carry the same filter.
+CREATE TABLE public.test_ign_nest (id int PRIMARY KEY, v int, stamp int);
+SELECT pgaudix.enable('public.test_ign_nest', NULL, '{stamp}');
+CREATE FUNCTION public.test_ign_nest_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.audit_operation = 'I' THEN
+        -- invalidate the source's plan while it is executing
+        ANALYZE public.test_ign_nest;
+        UPDATE public.test_ign_nest SET stamp = 42 WHERE id = NEW.id;   -- skipped
+        UPDATE public.test_ign_nest SET v = v + 1 WHERE id = NEW.id;    -- recorded
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER test_ign_nest_tr AFTER INSERT ON public.test_ign_nest_audit
+    FOR EACH ROW EXECUTE FUNCTION public.test_ign_nest_fn();
+INSERT INTO public.test_ign_nest VALUES (1, 1, 0);
+SELECT audit_operation, id, v, stamp FROM public.test_ign_nest_audit ORDER BY audit_id;
+SELECT pgaudix.disable('public.test_ign_nest', drop_data := true);
+DROP TABLE public.test_ign_nest;
+DROP FUNCTION public.test_ign_nest_fn();
+
+-- ============================================================
+-- Test 90: a column dropped without ALTER TABLE leaves ignore_columns
+-- ============================================================
+-- DROP TYPE ... CASCADE drops the column from the source (and the audit
+-- table) with no ALTER TABLE event; the name stayed in the list, so a new
+-- column of that name, or one renamed onto it, was silently ignored.
+CREATE TYPE public.test_ign_mood AS ENUM ('a', 'b');
+CREATE TABLE public.test_ign_cascade (id int, v int, m public.test_ign_mood, c int);
+SELECT pgaudix.enable('public.test_ign_cascade', NULL, '{m}');
+INSERT INTO public.test_ign_cascade VALUES (1, 1, 'a', 1);
+DROP TYPE public.test_ign_mood CASCADE;
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign_cascade';
+ALTER TABLE public.test_ign_cascade ADD COLUMN m int;
+UPDATE public.test_ign_cascade SET m = 42;                 -- recorded
+ALTER TABLE public.test_ign_cascade DROP COLUMN m;
+-- A column renamed onto the freed name is compared too
+CREATE TYPE public.test_ign_mood AS ENUM ('a', 'b');
+ALTER TABLE public.test_ign_cascade ADD COLUMN m public.test_ign_mood;
+SELECT pgaudix.set_ignore_columns('public.test_ign_cascade', '{m}');
+DROP TYPE public.test_ign_mood CASCADE;
+ALTER TABLE public.test_ign_cascade RENAME COLUMN c TO m;
+UPDATE public.test_ign_cascade SET m = 5;                  -- recorded
+SELECT audit_operation, id, v, m FROM public.test_ign_cascade_audit ORDER BY audit_id;
+SELECT pgaudix.disable('public.test_ign_cascade', drop_data := true);
+DROP TABLE public.test_ign_cascade;
+
+-- ============================================================
+-- Test 91: typed tables follow ALTER TYPE ... CASCADE
+-- ============================================================
+-- The columns of a typed table (CREATE TABLE ... OF type) change through
+-- ALTER TYPE ... CASCADE, which is not an ALTER TABLE: the audit table was
+-- not synced (DML failed after a RENAME ATTRIBUTE) and neither was the
+-- UPDATE filter.
+CREATE TYPE public.test_ign_rowt AS (id int, v int, note text);
+CREATE TABLE public.test_ign_typed OF public.test_ign_rowt;
+SELECT pgaudix.enable('public.test_ign_typed', NULL, '{note}');
+INSERT INTO public.test_ign_typed VALUES (1, 1, 'x');
+ALTER TYPE public.test_ign_rowt RENAME ATTRIBUTE note TO memo CASCADE;
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign_typed';
+UPDATE public.test_ign_typed SET memo = 'y';               -- ignored
+ALTER TYPE public.test_ign_rowt ADD ATTRIBUTE qty int CASCADE;
+ALTER TYPE public.test_ign_rowt ALTER ATTRIBUTE v TYPE bigint CASCADE;
+UPDATE public.test_ign_typed SET qty = 3, v = 2;           -- recorded
+ALTER TYPE public.test_ign_rowt DROP ATTRIBUTE memo CASCADE;
+ALTER TYPE public.test_ign_rowt ADD ATTRIBUTE note text CASCADE;
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign_typed';
+UPDATE public.test_ign_typed SET note = 'z';               -- recorded
+SELECT column_name, data_type FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'test_ign_typed_audit'
+  AND column_name NOT LIKE 'audit\_%' ORDER BY ordinal_position;
+SELECT audit_operation, id, v, qty, note FROM public.test_ign_typed_audit ORDER BY audit_id;
+SELECT pgaudix.disable('public.test_ign_typed', drop_data := true);
+DROP TABLE public.test_ign_typed;
+DROP TYPE public.test_ign_rowt;
+
+-- ============================================================
+-- Test 92: ignore_columns stays right when the audit table disagrees
+-- ============================================================
+-- The list was updated with the audit table's column names. After a mirrored
+-- column was renamed by hand (ddl_sync() only warns), a DROP / RENAME of
+-- the source column left its old name in the list, and a column added later
+-- with that name was silently ignored. Names that are no longer columns of
+-- the source now leave the list (c2 is no longer ignored either: recording
+-- too much is the safe side once the audit table was altered by hand).
+CREATE TABLE public.test_ign_hand (id int, a int, b int, c int);
+SELECT pgaudix.enable('public.test_ign_hand', NULL, '{b, c}');
+ALTER TABLE public.test_ign_hand_audit RENAME COLUMN b TO b_x;
+ALTER TABLE public.test_ign_hand_audit RENAME COLUMN c TO c_x;
+-- The first DDL on the source renames the column whose mirror was renamed:
+-- the rename is seen as c_x -> c2, which says nothing about "c"
+ALTER TABLE public.test_ign_hand RENAME COLUMN c TO c2;
+ALTER TABLE public.test_ign_hand DROP COLUMN b;
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign_hand';
+ALTER TABLE public.test_ign_hand ADD COLUMN b int, ADD COLUMN c int;
+INSERT INTO public.test_ign_hand (id, a) VALUES (1, 0);
+UPDATE public.test_ign_hand SET b = 42;                   -- recorded
+UPDATE public.test_ign_hand SET c = 43;                   -- recorded
+SELECT audit_operation, id, a, b, c FROM public.test_ign_hand_audit ORDER BY audit_id;
+SELECT pgaudix.disable('public.test_ign_hand', drop_data := true);
+DROP TABLE public.test_ign_hand;
+
+-- ============================================================
+-- Test 93: DDL on a table issued with another command tag is synced
+-- ============================================================
+-- ALTER VIEW / FOREIGN TABLE / MATERIALIZED VIEW ... RENAME COLUMN and
+-- ALTER INDEX ... RENAME TO also work on a plain table, under their own
+-- command tags: the audit table was not synced and DML failed.
+CREATE TABLE public.test_tags (id int, a int, b int);
+SELECT pgaudix.enable('public.test_tags', NULL, '{b}');
+ALTER VIEW public.test_tags RENAME COLUMN a TO a1;
+ALTER FOREIGN TABLE public.test_tags RENAME COLUMN a1 TO a2;
+ALTER MATERIALIZED VIEW public.test_tags RENAME COLUMN b TO b2;
+ALTER INDEX public.test_tags RENAME TO test_tags2;
+SELECT source_table, audit_table, ignore_columns FROM pgaudix.monitored_tables
+WHERE source_table LIKE 'test\_tags%';
+INSERT INTO public.test_tags2 VALUES (1, 1, 1);
+UPDATE public.test_tags2 SET b2 = 2;                      -- ignored
+UPDATE public.test_tags2 SET a2 = 2;                      -- recorded
+SELECT audit_operation, id, a2, b2 FROM public.test_tags2_audit ORDER BY audit_id;
+SELECT pgaudix.disable('public.test_tags2', drop_data := true);
+DROP TABLE public.test_tags2;
 
 -- Re-create test_orders for final cleanup block
 CREATE TABLE public.test_orders (

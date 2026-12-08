@@ -7,6 +7,7 @@ A native PostgreSQL extension for automatic table auditing. It mirrors table col
 - **Automatic audit tables**: creates a `<table>_audit` table with all columns from the source table plus audit metadata
 - **DML tracking**: captures every INSERT, UPDATE, DELETE, and TRUNCATE operation
 - **Single-row audit**: one audit row per operation with current values (`I`, `U`, `D`, `T`)
+- **UPDATE filter** (optional): skip UPDATEs that change nothing, or only columns you choose to ignore (`updated_at`, `updated_by`, ...)
 - **DDL sync**: automatically propagates `ALTER TABLE` changes (add/drop/rename columns, type changes) to the audit table, including table renames
 - **High performance**: the DML trigger is written in C using PostgreSQL's SPI interface
 - **Write-protected audit tables**: audit tables are locked down — only the trigger can write to them
@@ -135,6 +136,41 @@ SELECT pgaudix.enable('orders', audit_schema := 'audit');
 
 The schema must exist, and a caller that is not a superuser needs `CREATE` on it. The audit table then stays in that schema: `ALTER TABLE orders SET SCHEMA ...` and renaming the source's schema move only the source, while `ALTER SCHEMA audit RENAME ...` is followed by the registration. Renaming the source still renames its audit table. Two sources with the same table name cannot share one audit schema (the second `enable()`, or a `RENAME` onto that name, is refused).
 
+### Skipping UPDATEs that change nothing that matters
+
+By default every UPDATE is recorded, even one that writes back the same values. ORMs often save whole entities (every column, every time) and bump an `updated_at` / `updated_by` column on each save, so most of those audit rows carry no information. The UPDATE filter drops them:
+
+```sql
+-- At enable time (positional, or with named arguments)
+SELECT pgaudix.enable('orders', NULL, '{updated_at, updated_by}');
+SELECT pgaudix.enable(target_table => 'orders', audit_schema => NULL,
+                      ignore_columns => '{updated_at, updated_by}');
+
+-- Or later, on a table already audited (no disable/enable needed)
+SELECT pgaudix.set_ignore_columns('orders', '{updated_at, updated_by}');
+```
+
+`ignore_columns` has three kinds of values:
+
+| `ignore_columns` | UPDATE recorded when |
+|------------------|----------------------|
+| `NULL` (default) | always (every UPDATE, as in 1.1.0) |
+| `'{}'`           | at least one column changed |
+| `'{a, b}'`       | at least one column other than `a` and `b` changed |
+
+How it behaves:
+
+- OLD and NEW are compared column by column, **byte for byte** (after detoasting, so a value stored compressed or out of line compares by content). `NULL` → value and value → `NULL` are changes; `NULL` → `NULL` is not (`IS DISTINCT FROM` semantics). The comparison is binary on purpose: an audit log must not lose a change the type's `=` would call equal (`'A' = 'a'` in `citext`, `1.0 = 1.00` in `numeric`), and some types have no `=` at all (`json`, `point`). The flip side: a value that only changes its representation (`numeric` scale, `json` whitespace) is recorded; `jsonb` normalizes its input, so it is not.
+- Only UPDATE is filtered. INSERT, DELETE and TRUNCATE are always recorded.
+- A recorded UPDATE still stores the whole row, ignored columns included (with their current value). Skipped UPDATEs leave no trace, so the "before" values of an ignored column are no longer the previous audit row.
+- Virtual generated columns (PostgreSQL 18+) are never compared (they have no stored value, and their audit column is always `NULL`); stored generated columns are.
+- Columns are kept by name and follow DDL: `RENAME COLUMN` keeps an ignored column ignored under its new name; `DROP COLUMN` removes it from the list (a column added later with the same name is compared). Dropping the last ignored column leaves `'{}'`: no-op UPDATEs stay filtered; pass `NULL` to turn the filter off.
+- Each name must be an existing column of the table (duplicates are removed, the list is kept in column order). Changing the filter requires owning the table, like `enable()`.
+- `set_ignore_columns()` takes effect at once in its own session and, when its transaction commits, in every other session (each backend caches the filter with its audit plan and is told to rebuild it; a transaction already running there picks it up by its next transaction at the latest). A rollback undoes it.
+- The filter is stored in the registry (`pgaudix.monitored_tables.ignore_columns`) and survives `pg_dump` / restore. `status()` does not show it (its result columns are unchanged since 1.1.0); query the registry instead: `SELECT source_schema, source_table, ignore_columns FROM pgaudix.monitored_tables`.
+
+Cost: comparing a row that turns out to be changed adds about 0.1–0.2 µs to the ~8 µs an audited UPDATE costs; a skipped UPDATE costs about 0.5 µs instead of the full audit INSERT (see *Benchmark*).
+
 ### Identifying the application user
 
 `audit_user` is the PostgreSQL role of the connection and `audit_client_addr` is the address it came from. An application that connects with a single role (the usual SaaS setup) records that role and its own server address on every row, so it also reports the end user, and the end user's address, through session variables, once per transaction or request:
@@ -174,7 +210,7 @@ SELECT audit_operation, id, amount, status FROM orders_audit ORDER BY audit_id;
 --  U               |  1 | 105.00 | shipped
 ```
 
-> The "before" values of any UPDATE are the previous audit row for that record — no need to store them twice.
+> The "before" values of any UPDATE are the previous audit row for that record — no need to store them twice. With an UPDATE filter (see *Skipping UPDATEs that change nothing that matters*) this holds for the compared columns only.
 
 **DELETE** — one audit row with the deleted values:
 
@@ -234,6 +270,9 @@ Details worth knowing:
 - **Type changes** are applied to the audit table with an explicit cast (`USING column::newtype`). If the audit history cannot be converted (for example `int` to `uuid`), the audit column is converted to `text` instead and a `WARNING` is raised: history is preserved and auditing keeps working. An audit column of type `text` is never changed again. **Narrowing a character type truncates history**: an explicit cast to `varchar(n)` / `char(n)` cuts longer values instead of failing, so `varchar(20)` → `varchar(5)` turns an audited `'Alexander'` into `'Alexa'` without a warning, even though the source's own `ALTER` only succeeds once its current values fit.
 - **Domains** are mirrored with their base type (`numeric(8,2)` for a domain over it), so `NOT NULL` or `CHECK` constraints of the domain do not reject the NULL data of `T` rows.
 - **Every `TRUNCATE` is recorded**, also when several run inside one function or `DO` block.
+- **UPDATE filter**: an ignored column that is renamed stays ignored under its new name; one that is dropped leaves `ignore_columns`, also when it goes away without an `ALTER TABLE` (`DROP TYPE ... CASCADE`).
+- **Typed tables** (`CREATE TABLE ... OF type`): `ALTER TYPE ... ADD / DROP / RENAME / ALTER ATTRIBUTE ... CASCADE` is synced like the equivalent `ALTER TABLE`.
+- **Other command tags**: `ALTER VIEW`, `ALTER FOREIGN TABLE` and `ALTER MATERIALIZED VIEW ... RENAME COLUMN`, and `ALTER INDEX ... RENAME TO`, also work on a plain table and are synced too.
 - **Generated columns**: stored generated columns are mirrored with their values. Virtual generated columns (PostgreSQL 18+) have no stored value, so their audit column is always `NULL`; derive the value from the audited columns when needed.
 - **`session_replication_role = replica`**: DML, TRUNCATE and DDL sync keep working (all triggers are `ENABLE ALWAYS`).
 
@@ -265,6 +304,8 @@ SELECT pgaudix.disable('orders', drop_data := true);
 |----------|-------------|
 | `pgaudix.enable(target_table regclass)` | Start auditing a table. Creates the `_audit` table in the source's schema, and triggers. Caller must own the table or be a superuser. Regular tables only: partitioned tables, partitions and tables that use inheritance are refused (see *Not supported*). |
 | `pgaudix.enable(target_table regclass, audit_schema name)` | Same, with the audit table created in `audit_schema`, where it stays (see *Keeping audit tables in a schema of their own*). `NULL` behaves like the one-argument form. The caller also needs `CREATE` on `audit_schema`. |
+| `pgaudix.enable(target_table regclass, audit_schema name, ignore_columns name[])` | Same, with an UPDATE filter (see *Skipping UPDATEs that change nothing that matters*). `NULL` records every UPDATE. |
+| `pgaudix.set_ignore_columns(target_table regclass, ignore_columns name[])` | Change the UPDATE filter of a monitored table. Same ownership rule. |
 | `pgaudix.disable(target_table regclass, drop_data boolean DEFAULT false)` | Stop auditing. Optionally drops the audit table. Same ownership rule. |
 | `pgaudix.status()` | List all monitored tables with integrity checks. |
 
@@ -276,6 +317,8 @@ SELECT pgaudix.disable('orders', drop_data := true);
 GRANT USAGE ON SCHEMA pgaudix TO app_admin;
 GRANT EXECUTE ON FUNCTION pgaudix.enable(regclass),
                           pgaudix.enable(regclass, name),
+                          pgaudix.enable(regclass, name, name[]),
+                          pgaudix.set_ignore_columns(regclass, name[]),
                           pgaudix.disable(regclass, boolean),
                           pgaudix.status() TO app_admin;
 ```
@@ -287,10 +330,15 @@ Audit tables are owned by the extension owner. Grant `SELECT` on `<table>_audit`
 Install the new release files and run, in each database that has the extension:
 
 ```sql
-ALTER EXTENSION pgaudix UPDATE TO '1.1.0';
+ALTER EXTENSION pgaudix UPDATE TO '1.2.0';
 ```
 
-Existing registrations keep their audit tables next to their sources, and GRANTs on `enable(regclass)` are kept. `enable(regclass, name)` is new, so grant it separately.
+From 1.0.0 the update runs through 1.1.0 automatically. Install the new shared library before running it (the 1.2.0 SQL needs it; the new library also keeps working with the older SQL until the update runs, with no UPDATE filter).
+
+There is no downgrade: a dump taken from a 1.2.0 database restores only into a server with pgaudix 1.2.0 or later (restoring it into 1.1.0 fails on the `ignore_columns` column of the registry, and `psql` would carry on without the registrations).
+
+- **1.1.0 → 1.2.0**: existing registrations get `ignore_columns = NULL`, so they keep recording every UPDATE. GRANTs on `enable(regclass)` and `enable(regclass, name)` are kept; `enable(regclass, name, name[])` and `set_ignore_columns(regclass, name[])` are new, so grant them separately.
+- **1.0.0 → 1.1.0**: existing registrations keep their audit tables next to their sources, and GRANTs on `enable(regclass)` are kept. `enable(regclass, name)` is new, so grant it separately.
 
 ### Backup and restore
 
@@ -318,15 +366,16 @@ docker compose exec pgaudix bash -c "cd /pgaudix && make USE_PGXS=1 installcheck
 
 ### Benchmark
 
-`make USE_PGXS=1 bench` runs `test/bench.sql`: 200k-row INSERT, UPDATE and DELETE on a 6-column table with and without auditing, best of three rounds. It is a measurement, not a CI test: numbers depend on the machine, so compare runs on the same host. Reference on a developer laptop (PostgreSQL 17 in Docker):
+`make USE_PGXS=1 bench` runs `test/bench.sql`: 200k-row INSERT, UPDATE and DELETE on a 6-column table without auditing (*plain*), audited (*audited*) and audited with `ignore_columns => '{e}'` (*filtered*), best of three rounds. `UPDATE` changes a compared column (every row is compared, then recorded: the comparison is pure overhead); `UPDATE (e)` changes only the ignored column (every row is compared and skipped). It is a measurement, not a CI test: numbers depend on the machine, so compare runs on the same host. Reference on a developer workstation (PostgreSQL 17 in Docker):
 
-| Operation | No audit | Audited | Audit cost per row |
-|-----------|---------:|--------:|-------------------:|
-| INSERT    |    84 ms | 1319 ms |             6.2 µs |
-| UPDATE    |   110 ms | 1375 ms |             6.3 µs |
-| DELETE    |    37 ms | 1294 ms |             6.3 µs |
+| Operation    | Plain | Audited | Filtered | Audit cost per row | Filtered cost per row |
+|--------------|------:|--------:|---------:|-------------------:|----------------------:|
+| INSERT       | 128 ms | 1768 ms | 1770 ms |             8.2 µs |                8.2 µs |
+| UPDATE       | 178 ms | 1871 ms | 1895 ms |             8.5 µs |                8.6 µs |
+| UPDATE (e)   | 202 ms | 1862 ms |  297 ms |             8.3 µs |                0.5 µs |
+| DELETE       |  70 ms | 1725 ms | 1722 ms |             8.3 µs |                8.3 µs |
 
-The remaining cost is the INSERT into the audit table (primary key and timestamp index); the trigger caches its plan per relation.
+The remaining cost is the INSERT into the audit table (primary key and timestamp index); the trigger caches its plan (and UPDATE filter) per relation.
 
 ### Project structure
 
@@ -339,9 +388,11 @@ pgaudix/
 │   └── smoke-test.sh           # CREATE EXTENSION check against an image
 ├── Makefile                    # PGXS build system
 ├── pgaudix.control            # Extension metadata
-├── pgaudix--1.1.0.sql         # SQL install script (PL/pgSQL functions, event triggers)
+├── pgaudix--1.2.0.sql         # SQL install script (PL/pgSQL functions, event triggers)
+├── pgaudix--1.1.0--1.2.0.sql  # Upgrade script from 1.1.0
 ├── pgaudix--1.0.0--1.1.0.sql  # Upgrade script from 1.0.0
-├── pgaudix--1.0.0.sql         # Install script of the previous release (kept, never edited)
+├── pgaudix--1.1.0.sql         # Install scripts of previous releases (kept, never edited)
+├── pgaudix--1.0.0.sql
 ├── install.sh / install.bat   # Install a release build (Linux, Windows)
 ├── src/
 │   ├── pgaudix.h              # Constants and declarations
@@ -350,7 +401,7 @@ pgaudix/
 │   ├── bench.sql                   # Benchmark (make bench)
 │   ├── sql/
 │   │   ├── pgaudix_test.sql        # Regression test input
-│   │   ├── pgaudix_upgrade.sql     # ALTER EXTENSION UPDATE from 1.0.0
+│   │   ├── pgaudix_upgrade.sql     # ALTER EXTENSION UPDATE 1.0.0 -> 1.1.0 -> 1.2.0
 │   │   └── pgaudix_generated.sql   # PostgreSQL 18+ only (virtual generated columns)
 │   └── expected/
 │       ├── pgaudix_test.out

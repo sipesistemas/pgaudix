@@ -47,9 +47,10 @@ CREATE INDEX ON public.orders_audit (audit_timestamp);
 - Uses parameterized `SPI_execute_with_args()` with error checking
 - `SECURITY DEFINER` with `SET search_path` for audit table write access
 
-### SQL install script (`pgaudix--1.1.0.sql`)
-- `pgaudix.monitored_tables` — registration table with `source_oid` for OID-based lookup
-- `pgaudix.enable(regclass, name)` — creates audit table (with attnum gap alignment) in the source's schema or in the given audit schema, triggers, registration. Serialized with LOCK TABLE. `enable(regclass)` calls it with NULL.
+### SQL install script (`pgaudix--1.2.0.sql`)
+- `pgaudix.monitored_tables` — registration table with `source_oid` for OID-based lookup and `ignore_columns` (UPDATE filter)
+- `pgaudix.enable(regclass, name, name[])` — creates audit table (with attnum gap alignment) in the source's schema or in the given audit schema, triggers, registration with the UPDATE filter. Serialized with LOCK TABLE. `enable(regclass)` and `enable(regclass, name)` call it with NULLs.
+- `pgaudix.set_ignore_columns(regclass, name[])` — changes the UPDATE filter; invalidates every backend's cached plan for the source
 - `pgaudix.disable(regclass, bool)` — drops triggers, optionally drops audit table
 - `pgaudix.status()` — lists monitored tables
 - `pgaudix.truncate_trigger()` — PL/pgSQL AFTER TRUNCATE trigger (statement-level)
@@ -65,7 +66,7 @@ CREATE INDEX ON public.orders_audit (audit_timestamp);
 - `enable()` serialized with `LOCK TABLE ... IN EXCLUSIVE MODE`
 - `audit_user` uses `session_user` (not `current_user`) for authentic identity
 
-## Test Cases (76 tests, an upgrade test file and a PG18-only virtual generated columns file)
+## Test Cases (88 tests, an upgrade test file and a PG18-only virtual generated columns file)
 
 1. Enable auditing
 2. INSERT audit
@@ -146,5 +147,17 @@ CREATE INDEX ON public.orders_audit (audit_timestamp);
 79. The audit schema is validated (existence, system schemas, CREATE privilege); one-argument enable() grants keep working
 80. disable() and DROP with the audit table in another schema
 81. An audit table renamed or moved by hand is put back (or followed, when pinned)
+82. ignore_columns skips UPDATEs that change only ignored columns (NULL -> value, value -> NULL, NULL -> NULL, multi-row)
+83. The default records every UPDATE; '{}' skips only no-op UPDATEs; binary comparison (numeric scale, jsonb)
+84. ignore_columns is validated and normalized; ownership and privileges of set_ignore_columns()
+85. set_ignore_columns() takes effect at once and rolls back
+86. DDL sync keeps ignore_columns in step (RENAME / swap / TYPE / RENAME TABLE / DROP / re-ADD)
+87. TOASTed and compressed values are compared by content
+88. Other types, domains and a pinned audit schema
+89. A nested UPDATE fired from an audit INSERT honours the filter (private plan)
+90. A column dropped without ALTER TABLE (DROP TYPE ... CASCADE) leaves ignore_columns
+91. Typed tables follow ALTER TYPE ... CASCADE (audit table and filter)
+92. ignore_columns drops names that are no longer source columns (audit column renamed by hand)
+93. ALTER VIEW / FOREIGN TABLE / MATERIALIZED VIEW / INDEX on a plain table is synced
 
-`test/sql/pgaudix_upgrade.sql`: ALTER EXTENSION UPDATE from 1.0.0 keeps registrations and GRANTs, and leaves the same catalog as a fresh 1.1.0 install.
+`test/sql/pgaudix_upgrade.sql`: ALTER EXTENSION UPDATE 1.0.0 -> 1.1.0 -> 1.2.0 keeps registrations and GRANTs (the current library also runs the 1.0.0 objects), and leaves the same catalog as a fresh 1.2.0 install.
