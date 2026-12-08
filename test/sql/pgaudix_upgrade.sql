@@ -1,4 +1,4 @@
--- pgaudix upgrade path: 1.0.0 -> 1.1.0 -> 1.2.0
+-- pgaudix upgrade path: 1.0.0 -> 1.1.0 -> 1.2.0 -> 1.2.1
 
 CREATE EXTENSION pgaudix VERSION '1.0.0';
 
@@ -63,7 +63,30 @@ UPDATE public.test_upg3 SET v = 1;
 UPDATE public.test_upg3 SET v = 2;
 SELECT audit_operation, id, v FROM public.test_upg3_audit ORDER BY audit_id;
 
--- The upgraded catalog matches a fresh 1.2.0 install
+-- Under 1.2.0 a column dropped by DROP DOMAIN ... CASCADE left its mirror
+-- live (test 94 of pgaudix_test): a dump/restore would restore the audit
+-- table out of alignment. The update to 1.2.1 drops it.
+CREATE DOMAIN public.test_upg_dom AS int;
+CREATE TABLE public.test_upg4 (id int, d public.test_upg_dom, note text);
+SELECT pgaudix.enable('public.test_upg4');
+INSERT INTO public.test_upg4 VALUES (1, 42, 'first');
+DROP DOMAIN public.test_upg_dom CASCADE;
+SELECT attname AS mirror FROM pg_attribute
+WHERE attrelid = 'public.test_upg4_audit'::regclass AND attnum > 0 AND NOT attisdropped
+  AND attname <> ALL (pgaudix.reserved_columns())
+ORDER BY attnum;
+
+-- 1.2.0 -> 1.2.1
+ALTER EXTENSION pgaudix UPDATE TO '1.2.1';
+SELECT extversion FROM pg_extension WHERE extname = 'pgaudix';
+SELECT attname AS mirror FROM pg_attribute
+WHERE attrelid = 'public.test_upg4_audit'::regclass AND attnum > 0 AND NOT attisdropped
+  AND attname <> ALL (pgaudix.reserved_columns())
+ORDER BY attnum;
+INSERT INTO public.test_upg4 VALUES (2, 'second');
+SELECT audit_operation, id, note FROM public.test_upg4_audit ORDER BY audit_id;
+
+-- The upgraded catalog matches a fresh 1.2.1 install
 REVOKE EXECUTE ON FUNCTION pgaudix.enable(regclass) FROM pgaudix_test_upg;
 REVOKE EXECUTE ON FUNCTION pgaudix.enable(regclass, name) FROM pgaudix_test_upg;
 CREATE TEMP TABLE upgraded AS
@@ -84,7 +107,8 @@ FROM pg_event_trigger;
 SELECT pgaudix.disable('test_upg_src.test_upg', drop_data := true);
 SELECT pgaudix.disable('public.test_upg2', drop_data := true);
 SELECT pgaudix.disable('public.test_upg3', drop_data := true);
-DROP TABLE test_upg_src.test_upg, public.test_upg2, public.test_upg3;
+SELECT pgaudix.disable('public.test_upg4', drop_data := true);
+DROP TABLE test_upg_src.test_upg, public.test_upg2, public.test_upg3, public.test_upg4;
 DROP SCHEMA test_upg_src, test_upg_aud;
 REVOKE ALL ON SCHEMA pgaudix FROM pgaudix_test_upg;
 DROP EXTENSION pgaudix;

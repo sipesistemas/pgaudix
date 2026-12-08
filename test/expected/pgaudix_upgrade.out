@@ -1,4 +1,4 @@
--- pgaudix upgrade path: 1.0.0 -> 1.1.0 -> 1.2.0
+-- pgaudix upgrade path: 1.0.0 -> 1.1.0 -> 1.2.0 -> 1.2.1
 CREATE EXTENSION pgaudix VERSION '1.0.0';
 CREATE TABLE public.test_upg (id int PRIMARY KEY, name text);
 SELECT pgaudix.enable('public.test_upg');
@@ -139,7 +139,59 @@ SELECT audit_operation, id, v FROM public.test_upg3_audit ORDER BY audit_id;
  U               |  1 | 2
 (2 rows)
 
--- The upgraded catalog matches a fresh 1.2.0 install
+-- Under 1.2.0 a column dropped by DROP DOMAIN ... CASCADE left its mirror
+-- live (test 94 of pgaudix_test): a dump/restore would restore the audit
+-- table out of alignment. The update to 1.2.1 drops it.
+CREATE DOMAIN public.test_upg_dom AS int;
+CREATE TABLE public.test_upg4 (id int, d public.test_upg_dom, note text);
+SELECT pgaudix.enable('public.test_upg4');
+ enable 
+--------
+ 
+(1 row)
+
+INSERT INTO public.test_upg4 VALUES (1, 42, 'first');
+DROP DOMAIN public.test_upg_dom CASCADE;
+NOTICE:  drop cascades to column d of table test_upg4
+SELECT attname AS mirror FROM pg_attribute
+WHERE attrelid = 'public.test_upg4_audit'::regclass AND attnum > 0 AND NOT attisdropped
+  AND attname <> ALL (pgaudix.reserved_columns())
+ORDER BY attnum;
+ mirror 
+--------
+ id
+ d
+ note
+(3 rows)
+
+-- 1.2.0 -> 1.2.1
+ALTER EXTENSION pgaudix UPDATE TO '1.2.1';
+WARNING:  pgaudix: dropping column d of audit table public.test_upg4_audit and its history: the column no longer exists in public.test_upg4
+SELECT extversion FROM pg_extension WHERE extname = 'pgaudix';
+ extversion 
+------------
+ 1.2.1
+(1 row)
+
+SELECT attname AS mirror FROM pg_attribute
+WHERE attrelid = 'public.test_upg4_audit'::regclass AND attnum > 0 AND NOT attisdropped
+  AND attname <> ALL (pgaudix.reserved_columns())
+ORDER BY attnum;
+ mirror 
+--------
+ id
+ note
+(2 rows)
+
+INSERT INTO public.test_upg4 VALUES (2, 'second');
+SELECT audit_operation, id, note FROM public.test_upg4_audit ORDER BY audit_id;
+ audit_operation | id |  note  
+-----------------+----+--------
+ I               |  1 | first
+ I               |  2 | second
+(2 rows)
+
+-- The upgraded catalog matches a fresh 1.2.1 install
 REVOKE EXECUTE ON FUNCTION pgaudix.enable(regclass) FROM pgaudix_test_upg;
 REVOKE EXECUTE ON FUNCTION pgaudix.enable(regclass, name) FROM pgaudix_test_upg;
 CREATE TEMP TABLE upgraded AS
@@ -174,7 +226,13 @@ SELECT pgaudix.disable('public.test_upg3', drop_data := true);
  
 (1 row)
 
-DROP TABLE test_upg_src.test_upg, public.test_upg2, public.test_upg3;
+SELECT pgaudix.disable('public.test_upg4', drop_data := true);
+ disable 
+---------
+ 
+(1 row)
+
+DROP TABLE test_upg_src.test_upg, public.test_upg2, public.test_upg3, public.test_upg4;
 DROP SCHEMA test_upg_src, test_upg_aud;
 REVOKE ALL ON SCHEMA pgaudix FROM pgaudix_test_upg;
 DROP EXTENSION pgaudix;
@@ -183,7 +241,7 @@ CREATE EXTENSION pgaudix;
 SELECT extversion FROM pg_extension WHERE extname = 'pgaudix';
  extversion 
 ------------
- 1.2.0
+ 1.2.1
 (1 row)
 
 SELECT coalesce(u.proname, f.proname) AS proname, coalesce(u.args, f.args) AS args,
