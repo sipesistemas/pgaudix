@@ -45,7 +45,7 @@ Native C PostgreSQL extension for automatic table auditing using PGXS build syst
 
 ## Development Environment
 
-Docker-based (Windows host). PostgreSQL 17 runs inside a container with build tools.
+Docker-based (Windows host). PostgreSQL 18 runs inside a container with build tools.
 
 - **Port**: 5433 (mapped from container's 5432)
 - **Database**: `pgaudix_dev`

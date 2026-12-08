@@ -13,7 +13,7 @@ A native PostgreSQL extension for automatic table auditing. It mirrors table col
 
 ## Requirements
 
-- PostgreSQL 16+
+- PostgreSQL 18+
 - Docker (for development)
 
 ## Quick Start
@@ -24,7 +24,7 @@ A native PostgreSQL extension for automatic table auditing. It mirrors table col
 docker compose up --build -d
 ```
 
-This builds the extension inside a PostgreSQL 17 container and starts it on **port 5433**.
+This builds the extension inside a PostgreSQL 18 container and starts it on **port 5433**.
 
 ### 2. Connect to the database
 
@@ -59,7 +59,7 @@ Every release publishes the official `postgres` image (Debian) with pgaudix inst
 | `ghcr.io/sipesistemas/pgaudix:<version>-pg<major>` | that release, e.g. `1.0.0-pg18` |
 | `ghcr.io/sipesistemas/pgaudix:pg<major>`           | the latest release for that major |
 
-Majors: 16, 17 and 18. The image behaves exactly like `postgres:<major>` (same environment variables, entrypoint and data directory); the extension is installed but not created, so run `CREATE EXTENSION pgaudix;` in each database (or in `template1`, or from a script in `/docker-entrypoint-initdb.d/`).
+Majors: 18 and 19. The image behaves exactly like `postgres:<major>` (same environment variables, entrypoint and data directory); the extension is installed but not created, so run `CREATE EXTENSION pgaudix;` in each database (or in `template1`, or from a script in `/docker-entrypoint-initdb.d/`).
 
 ```bash
 docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres ghcr.io/sipesistemas/pgaudix:1.0.0-pg18
@@ -332,7 +332,7 @@ The remaining cost is the INSERT into the audit table (primary key and timestamp
 
 ```
 pgaudix/
-├── Dockerfile                  # Build environment (postgres:17 + build tools)
+├── Dockerfile                  # Build environment (postgres:18 + build tools)
 ├── docker-compose.yml          # Dev environment on port 5433
 ├── docker/
 │   ├── Dockerfile.release      # Release image (postgres:<major> + pgaudix), published to ghcr.io
@@ -342,7 +342,7 @@ pgaudix/
 ├── pgaudix--1.1.0.sql         # SQL install script (PL/pgSQL functions, event triggers)
 ├── pgaudix--1.0.0--1.1.0.sql  # Upgrade script from 1.0.0
 ├── pgaudix--1.0.0.sql         # Install script of the previous release (kept, never edited)
-├── install.sh / install.bat   # Install a release build (Linux/macOS, Windows)
+├── install.sh / install.bat   # Install a release build (Linux, Windows)
 ├── src/
 │   ├── pgaudix.h              # Constants and declarations
 │   └── pgaudix.c              # C trigger function (SPI-based DML auditing)
@@ -356,7 +356,7 @@ pgaudix/
 │       ├── pgaudix_test.out
 │       ├── pgaudix_upgrade.out
 │       └── pgaudix_generated.out
-└── .github/workflows/          # CI (tests on PG 16/17/18) and release builds
+└── .github/workflows/          # CI (tests on PG 18/19) and release builds
 ```
 
 ## Security
