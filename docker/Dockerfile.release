@@ -9,10 +9,16 @@ ARG PG_MAJOR=18
 FROM postgres:${PG_MAJOR} AS build
 ARG PG_MAJOR
 
+# Headers of the server version the image ships (PG_VERSION, set by the
+# official image), not the newest one in the PGDG repository: the module must
+# not need a newer minor than the runtime stage runs. Headers of a newer minor
+# can call functions the older server lacks (16.16's inline heap_getattr()
+# calls heap_datum_check(), so a module built with them does not load on
+# 16.15), and the official image can lag the repository by days.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
        build-essential \
-       postgresql-server-dev-${PG_MAJOR} \
+       postgresql-server-dev-${PG_MAJOR}=${PG_VERSION} \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /pgaudix

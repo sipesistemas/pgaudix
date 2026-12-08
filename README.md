@@ -393,7 +393,7 @@ pgaudix/
 ├── pgaudix--1.0.0--1.1.0.sql  # Upgrade script from 1.0.0
 ├── pgaudix--1.1.0.sql         # Install scripts of previous releases (kept, never edited)
 ├── pgaudix--1.0.0.sql
-├── install.sh / install.bat   # Install a release build (Linux/macOS, Windows)
+├── install.sh / install.bat   # Install a release build (Linux, Windows)
 ├── src/
 │   ├── pgaudix.h              # Constants and declarations
 │   └── pgaudix.c              # C trigger function (SPI-based DML auditing)
