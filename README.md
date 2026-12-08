@@ -57,13 +57,13 @@ Every release publishes the official `postgres` image (Debian) with pgaudix inst
 
 | Tag                        | Points to                                |
 |----------------------------|------------------------------------------|
-| `ghcr.io/sipesistemas/pgaudix:<version>-pg<major>` | that release, e.g. `1.0.0-pg18` |
+| `ghcr.io/sipesistemas/pgaudix:<version>-pg<major>` | that release, e.g. `1.2.0-pg18` |
 | `ghcr.io/sipesistemas/pgaudix:pg<major>`           | the latest release for that major |
 
 Majors: 18 and 19. The image behaves exactly like `postgres:<major>` (same environment variables, entrypoint and data directory); the extension is installed but not created, so run `CREATE EXTENSION pgaudix;` in each database (or in `template1`, or from a script in `/docker-entrypoint-initdb.d/`).
 
 ```bash
-docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres ghcr.io/sipesistemas/pgaudix:1.0.0-pg18
+docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres ghcr.io/sipesistemas/pgaudix:1.2.0-pg18
 ```
 
 docker-compose:
@@ -71,7 +71,7 @@ docker-compose:
 ```yaml
 services:
   db:
-    image: ghcr.io/sipesistemas/pgaudix:1.0.0-pg18
+    image: ghcr.io/sipesistemas/pgaudix:1.2.0-pg18
     environment:
       POSTGRES_PASSWORD: postgres
     ports:
@@ -82,7 +82,7 @@ Testcontainers (.NET, `Testcontainers.PostgreSql`):
 
 ```csharp
 var postgres = new PostgreSqlBuilder()
-    .WithImage("ghcr.io/sipesistemas/pgaudix:1.0.0-pg18")
+    .WithImage("ghcr.io/sipesistemas/pgaudix:1.2.0-pg18")
     .Build();
 ```
 
@@ -167,7 +167,7 @@ How it behaves:
 - Columns are kept by name and follow DDL: `RENAME COLUMN` keeps an ignored column ignored under its new name; `DROP COLUMN` removes it from the list (a column added later with the same name is compared). Dropping the last ignored column leaves `'{}'`: no-op UPDATEs stay filtered; pass `NULL` to turn the filter off.
 - Each name must be an existing column of the table (duplicates are removed, the list is kept in column order). Changing the filter requires owning the table, like `enable()`.
 - `set_ignore_columns()` takes effect at once in its own session and, when its transaction commits, in every other session (each backend caches the filter with its audit plan and is told to rebuild it; a transaction already running there picks it up by its next transaction at the latest). A rollback undoes it.
-- The filter is stored in the registry (`pgaudix.monitored_tables.ignore_columns`) and survives `pg_dump` / restore. `status()` does not show it (its result columns are unchanged since 1.1.0); query the registry instead: `SELECT source_schema, source_table, ignore_columns FROM pgaudix.monitored_tables`.
+- The filter is stored in the registry (`pgaudix.monitored_tables.ignore_columns`) and survives `pg_dump` / restore. `status()` does not show it (its result columns are unchanged since 1.1.0); query the registry instead: `SELECT source_schema, source_table, ignore_columns FROM pgaudix.monitored_tables` (a role other than a superuser needs `SELECT` on it, see *Privileges*).
 
 Cost: comparing a row that turns out to be changed adds about 0.1–0.2 µs to the ~8 µs an audited UPDATE costs; a skipped UPDATE costs about 0.5 µs instead of the full audit INSERT (see *Benchmark*).
 
@@ -321,6 +321,8 @@ GRANT EXECUTE ON FUNCTION pgaudix.enable(regclass),
                           pgaudix.set_ignore_columns(regclass, name[]),
                           pgaudix.disable(regclass, boolean),
                           pgaudix.status() TO app_admin;
+-- Optional: read the registry (to see each table's UPDATE filter)
+GRANT SELECT ON pgaudix.monitored_tables TO app_admin;
 ```
 
 Audit tables are owned by the extension owner. Grant `SELECT` on `<table>_audit` explicitly to whoever needs to read the log.

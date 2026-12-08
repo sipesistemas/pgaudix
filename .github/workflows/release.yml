@@ -2,10 +2,11 @@ name: Release
 
 # A release is cut by merging into main a change of default_version in
 # pgaudix.control: when the tag v<default_version> does not exist yet, this
-# workflow builds and tests every package and image, and the last job creates
-# the GitHub Release together with the tag. Pushes that leave the version
-# alone stop at check-version. Nothing is tagged unless every build passed;
-# re-run the workflow (or run it by hand) after a failure.
+# workflow builds and tests every package, then pushes the images, and the last
+# job creates the GitHub Release together with the tag. Pushes that leave the
+# version alone stop at check-version. Images are pushed only after the
+# packages passed, and nothing is tagged unless the images were pushed too;
+# after a failure, re-run the failed jobs (or run the workflow by hand on main).
 on:
   push:
     branches: [main]
@@ -33,14 +34,32 @@ jobs:
       - name: Release needed when v<default_version> is not tagged yet
         id: version
         run: |
+          # A run by hand on another branch or on a tag would publish code
+          # that is not on main.
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "ERROR: releases are cut from main, not from ${GITHUB_REF}"
+            exit 1
+          fi
           VERSION="$(sed -nE "s/^default_version = '([^']+)'$/\1/p" pgaudix.control)"
           test -n "$VERSION" || { echo "ERROR: no default_version in pgaudix.control"; exit 1; }
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" >/dev/null; then
-            echo "v${VERSION} already released, nothing to do"
-            echo "release=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          # --exit-code: 0 when the tag exists, 2 when it does not. Any other
+          # status (network, authentication) is not "not released yet": it
+          # would rebuild a released version and overwrite its images.
+          status=0
+          git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" >/dev/null || status=$?
+          case "$status" in
+            0)
+              echo "v${VERSION} already released, nothing to do"
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            2) ;;
+            *)
+              echo "ERROR: git ls-remote failed (exit status ${status})"
+              exit 1
+              ;;
+          esac
           test -f "pgaudix--${VERSION}.sql" || { echo "ERROR: pgaudix--${VERSION}.sql not found"; exit 1; }
           echo "Releasing pgaudix ${VERSION}"
           echo "release=true" >> "$GITHUB_OUTPUT"
@@ -168,9 +187,11 @@ jobs:
 
   # PostgreSQL image with the extension installed, for docker-compose and
   # Testcontainers: ghcr.io/sipesistemas/pgaudix:<version>-pg<major> and
-  # pg<major> (moves to every release of that major).
+  # pg<major> (moves to every release of that major). Pushed only after the
+  # packages passed the regression suite: pg<major> must not move to a
+  # version that is not released.
   docker-image:
-    needs: check-version
+    needs: [check-version, build-linux, build-windows]
     if: needs.check-version.outputs.release == 'true'
     runs-on: ubuntu-latest
 
@@ -246,8 +267,10 @@ jobs:
           cache-from: type=gha,scope=pg${{ matrix.pg_version }}
           cache-to: type=gha,mode=max,scope=pg${{ matrix.pg_version }}
 
+  # Last job: once the tag exists, check-version skips this version, so a job
+  # that failed after the tag was created could not be redone by a re-run.
   release:
-    needs: [check-version, build-linux, build-windows]
+    needs: [check-version, build-linux, build-windows, docker-image]
     if: needs.check-version.outputs.release == 'true'
     runs-on: ubuntu-latest
 
