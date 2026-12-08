@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg_version: [18, 17, 16]
+        pg_version: [19, 18]
 
     container:
       image: postgres:${{ matrix.pg_version }}
