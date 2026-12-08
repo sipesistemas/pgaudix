@@ -17,9 +17,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
-#if PG_VERSION_NUM >= 160000
 #include "varatt.h"
-#endif
 
 PG_MODULE_MAGIC;
 
