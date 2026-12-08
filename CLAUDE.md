@@ -23,6 +23,7 @@ Native C PostgreSQL extension for automatic table auditing using PGXS build syst
 - `pgaudix--1.2.0.sql` — full SQL install script for fresh installs (current version)
 - `pgaudix--1.1.0--1.2.0.sql` and `pgaudix--1.0.0--1.1.0.sql` — upgrade deltas; `pgaudix--1.1.0.sql` and `pgaudix--1.0.0.sql` are previous releases, kept as is
 - Future versions: ship a full `pgaudix--X.Y.Z.sql` plus a `pgaudix--<previous>--X.Y.Z.sql` delta; never rewrite a released script in place. `test/sql/pgaudix_upgrade.sql` checks that the upgraded catalog matches a fresh install
+- Releasing: no manual tag. Merging into `main` a change of `default_version` in `pgaudix.control` (with its scripts) makes `.github/workflows/release.yml` build and test the packages and the Docker image and then create the GitHub Release with tag `v<default_version>`; pushes that keep the version stop at its first job
 - `Makefile` — PGXS build (`make USE_PGXS=1`)
 - `pgaudix.control` — Extension metadata
 - `docker/Dockerfile.release` — release image (`postgres:<major>` + installed extension) pushed to `ghcr.io/sipesistemas/pgaudix` by the release workflow; `docker/smoke-test.sh` checks `CREATE EXTENSION` against it. The root `Dockerfile` is the dev environment only

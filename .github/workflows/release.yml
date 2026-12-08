@@ -1,32 +1,53 @@
 name: Release
 
+# A release is cut by merging into main a change of default_version in
+# pgaudix.control: when the tag v<default_version> does not exist yet, this
+# workflow builds and tests every package and image, and the last job creates
+# the GitHub Release together with the tag. Pushes that leave the version
+# alone stop at check-version. Nothing is tagged unless every build passed;
+# re-run the workflow (or run it by hand) after a failure.
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
+
+# Two pushes in a row must not release the same version twice.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   check-version:
     runs-on: ubuntu-latest
 
+    outputs:
+      release: ${{ steps.version.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: Tag must match default_version in pgaudix.control
+      - name: Release needed when v<default_version> is not tagged yet
+        id: version
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          if ! grep -q "^default_version = '${VERSION}'$" pgaudix.control; then
-            echo "ERROR: tag ${GITHUB_REF_NAME} does not match pgaudix.control:"
-            grep default_version pgaudix.control
-            exit 1
+          VERSION="$(sed -nE "s/^default_version = '([^']+)'$/\1/p" pgaudix.control)"
+          test -n "$VERSION" || { echo "ERROR: no default_version in pgaudix.control"; exit 1; }
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" >/dev/null; then
+            echo "v${VERSION} already released, nothing to do"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           test -f "pgaudix--${VERSION}.sql" || { echo "ERROR: pgaudix--${VERSION}.sql not found"; exit 1; }
           echo "Releasing pgaudix ${VERSION}"
+          echo "release=true" >> "$GITHUB_OUTPUT"
 
   build-linux:
     needs: check-version
+    if: needs.check-version.outputs.release == 'true'
     runs-on: ubuntu-latest
 
     strategy:
@@ -57,7 +78,7 @@ jobs:
 
       - name: Package release
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ needs.check-version.outputs.version }}"
           DIST="pgaudix-${VERSION}-pg${{ matrix.pg_version }}-linux-amd64"
           mkdir "$DIST"
           cp pgaudix.so pgaudix.control pgaudix--*.sql install.sh "$DIST/"
@@ -72,6 +93,7 @@ jobs:
 
   build-windows:
     needs: check-version
+    if: needs.check-version.outputs.release == 'true'
     runs-on: windows-latest
 
     steps:
@@ -123,7 +145,7 @@ jobs:
         shell: msys2 {0}
         run: |
           PG_VERSION=$(pg_config --version | sed 's/[^0-9]*\([0-9]*\).*/\1/')
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ needs.check-version.outputs.version }}"
           DIST="pgaudix-${VERSION}-pg${PG_VERSION}-windows-amd64"
           mkdir "$DIST"
           # Find the built shared library regardless of extension
@@ -149,6 +171,7 @@ jobs:
   # pg<major> (moves to every release of that major).
   docker-image:
     needs: check-version
+    if: needs.check-version.outputs.release == 'true'
     runs-on: ubuntu-latest
 
     permissions:
@@ -169,7 +192,7 @@ jobs:
       - name: Image tags
         id: tags
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ needs.check-version.outputs.version }}"
           PG="pg${{ matrix.pg_version }}"
           {
             echo "local=pgaudix-smoke:${PG}"
@@ -217,14 +240,15 @@ jobs:
           tags: ${{ steps.tags.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.version=v${{ needs.check-version.outputs.version }}
             org.opencontainers.image.description=PostgreSQL ${{ matrix.pg_version }} with the pgaudix extension
             org.opencontainers.image.licenses=MIT
           cache-from: type=gha,scope=pg${{ matrix.pg_version }}
           cache-to: type=gha,mode=max,scope=pg${{ matrix.pg_version }}
 
   release:
-    needs: [build-linux, build-windows]
+    needs: [check-version, build-linux, build-windows]
+    if: needs.check-version.outputs.release == 'true'
     runs-on: ubuntu-latest
 
     steps:
@@ -242,7 +266,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --title "pgaudix ${GITHUB_REF_NAME#v}" \
+          VERSION="${{ needs.check-version.outputs.version }}"
+          gh release create "v${VERSION}" \
+            --target "$GITHUB_SHA" \
+            --title "pgaudix ${VERSION}" \
             --generate-notes \
             dist/*
