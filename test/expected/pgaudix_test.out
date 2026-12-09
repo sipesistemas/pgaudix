@@ -1025,6 +1025,13 @@ DROP TABLE public.test_m4;
 -- ============================================================
 -- Test 36: registry survives pg_dump/restore
 -- ============================================================
+-- Verified ad hoc with pg_dump / pg_restore -j 16 of 400 audited tables
+-- (pg_regress drives a single session): after a restore every DDL
+-- statement on a monitored table heals the registry, and concurrent heals
+-- deadlocked, failing the statement that lost: tables came back without
+-- their triggers or primary key (1.2.0: 4 restores of 4 failed). Healers
+-- are serialized now (heal_registry()): 10 restores of 10 came back whole,
+-- with every registry row healed.
 -- monitored_tables (and its sequence) must be marked for dump, otherwise
 -- pg_dump skips their contents because they belong to the extension
 SELECT c.relname
@@ -1581,11 +1588,12 @@ SELECT evtname, evtenabled
 FROM pg_catalog.pg_event_trigger
 WHERE evtname LIKE 'pgaudix%'
 ORDER BY evtname;
-       evtname        | evtenabled 
-----------------------+------------
- pgaudix_ddl_sync     | A
- pgaudix_drop_cleanup | A
-(2 rows)
+        evtname        | evtenabled 
+-----------------------+------------
+ pgaudix_ddl_sync      | A
+ pgaudix_drop_cleanup  | A
+ pgaudix_trigger_check | A
+(3 rows)
 
 CREATE TABLE public.test_replica (id int);
 CREATE TABLE public.test_replica_drop (id int);
@@ -1897,10 +1905,10 @@ ORDER BY audit_id;
 -- The broken tables report their own problem only when they are altered
 ALTER TABLE public.test_broken ADD COLUMN y int;
 ERROR:  pgaudix: audit table public.test_broken_audit is missing — cannot sync DDL
-CONTEXT:  PL/pgSQL function ddl_sync() line 368 at RAISE
+CONTEXT:  PL/pgSQL function ddl_sync() line 369 at RAISE
 ALTER TABLE public.test_conflict2 ADD COLUMN y int;
 ERROR:  pgaudix: cannot rename public.test_conflict to public.test_conflict2: audit table public.test_conflict2_audit already exists
-CONTEXT:  PL/pgSQL function ddl_sync() line 231 at RAISE
+CONTEXT:  PL/pgSQL function ddl_sync() line 232 at RAISE
 -- Cleanup
 SELECT pgaudix.disable('public.test_unrelated', drop_data := true);
  disable 
@@ -3012,7 +3020,7 @@ EXCEPTION WHEN OTHERS THEN
     RAISE NOTICE 'OK: %', SQLERRM;
 END;
 $$;
-NOTICE:  OK: pgaudix: audit table public.test_slot_audit is out of alignment with public.test_slot: column b cannot take attnum 12 (the slot belongs to a column dropped directly from the audit table); rename the audit table to keep its history, then run pgaudix.disable('public.test_slot') and pgaudix.enable('public.test_slot') to rebuild it
+NOTICE:  OK: pgaudix: audit table public.test_slot_audit is out of alignment with public.test_slot: column b cannot take attnum 12 (the slot belongs to a column dropped directly from the audit table); run pgaudix.disable('public.test_slot') (the audit table is kept), rename the audit table to keep its history, then run pgaudix.enable('public.test_slot') to rebuild it
 -- The source is unchanged and still audited
 SELECT column_name
 FROM information_schema.columns
@@ -3473,7 +3481,7 @@ SELECT pgaudix.enable('public.test_pin3', audit_schema := 'test_aud');
 
 ALTER TABLE test_src2.test_pin2 RENAME TO test_pin3;
 ERROR:  pgaudix: cannot rename test_src2.test_pin2 to test_src2.test_pin3: audit table test_aud.test_pin3_audit already exists
-CONTEXT:  PL/pgSQL function ddl_sync() line 231 at RAISE
+CONTEXT:  PL/pgSQL function ddl_sync() line 232 at RAISE
 ALTER TABLE public.test_pin3 RENAME TO test_pin2_x;
 NOTICE:  pgaudix: synchronized audit registration to test_aud.test_pin2_x_audit
 ALTER TABLE test_src2.test_pin2 RENAME TO test_pin3;
@@ -3889,7 +3897,7 @@ SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_i
 SELECT pgaudix.set_ignore_columns('public.test_ign_val', '{nope}');
 ERROR:  pgaudix: column "nope" of relation public.test_ign_val does not exist
 CONTEXT:  PL/pgSQL function ignore_columns_of(regclass,name[]) line 26 at RAISE
-PL/pgSQL function set_ignore_columns(regclass,name[]) line 26 at assignment
+PL/pgSQL function set_ignore_columns(regclass,name[]) line 32 at assignment
 SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_ign_val';
  ignore_columns 
 ----------------
@@ -3917,7 +3925,7 @@ SELECT audit_operation, a, b, c FROM public.test_ign_val_audit ORDER BY audit_id
 CREATE TABLE public.test_ign_unmon (a int);
 SELECT pgaudix.set_ignore_columns('public.test_ign_unmon', '{a}');
 ERROR:  pgaudix: table public.test_ign_unmon is not monitored
-CONTEXT:  PL/pgSQL function set_ignore_columns(regclass,name[]) line 23 at RAISE
+CONTEXT:  PL/pgSQL function set_ignore_columns(regclass,name[]) line 29 at RAISE
 DROP TABLE public.test_ign_unmon;
 -- Only the table owner (or a superuser) may change the filter
 CREATE ROLE pgaudix_test_ign_other;
@@ -3932,7 +3940,7 @@ SELECT pgaudix.set_ignore_columns('public.test_ign_val', NULL);
 ERROR:  pgaudix: must be owner of table public.test_ign_val to manage its auditing
 CONTEXT:  PL/pgSQL function check_table_owner(regclass) line 19 at RAISE
 SQL statement "SELECT pgaudix.check_table_owner(target_table)"
-PL/pgSQL function set_ignore_columns(regclass,name[]) line 12 at PERFORM
+PL/pgSQL function set_ignore_columns(regclass,name[]) line 18 at PERFORM
 RESET ROLE;
 ALTER TABLE public.test_ign_val OWNER TO pgaudix_test_ign_other;
 SET ROLE pgaudix_test_ign_other;
@@ -4421,6 +4429,297 @@ SELECT pgaudix.disable('public.test_tags2', drop_data := true);
 (1 row)
 
 DROP TABLE public.test_tags2;
+-- ============================================================
+-- Test 94: DROP DOMAIN / COLLATION / FUNCTION ... CASCADE drops the mirror
+-- ============================================================
+-- The mirror of a domain column has the domain's base type, and mirrors
+-- carry no collation and no generation expression, so DROP DOMAIN /
+-- COLLATION / FUNCTION ... CASCADE dropped the source column and left its
+-- mirror live. With no ALTER TABLE event nothing dropped it, and a
+-- pg_dump/restore taken before the next DDL on the table restored an audit
+-- table with more columns than the source: the mirrors after it no longer
+-- lined up with their columns (see test 95 for what the DDL sync then did).
+-- Verified ad hoc with pg_dump / pg_restore (-j 1 and -j 4) after the same
+-- drops: the audit table is restored in line with its source, and later
+-- DDL syncs it; the same with a database updated from 1.2.0 before the
+-- dump (the update drops those mirrors, see pgaudix_upgrade.sql).
+CREATE DOMAIN public.test_casc_dom AS int;
+CREATE COLLATION public.test_casc_coll FROM "C";
+CREATE FUNCTION public.test_casc_twice(int) RETURNS int
+    IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2';
+CREATE TABLE public.test_casc (
+    id   int,
+    d    public.test_casc_dom,
+    c    text COLLATE public.test_casc_coll,
+    g    int GENERATED ALWAYS AS (public.test_casc_twice(id)) STORED,
+    note text
+);
+SELECT pgaudix.enable('public.test_casc', NULL, '{d, c, g}');
+ enable 
+--------
+ 
+(1 row)
+
+INSERT INTO public.test_casc (id, d, c, note) VALUES (1, 42, 'x', 'first');
+DROP DOMAIN public.test_casc_dom CASCADE;
+NOTICE:  drop cascades to column d of table test_casc
+DROP COLLATION public.test_casc_coll CASCADE;
+NOTICE:  drop cascades to column c of table test_casc
+DROP FUNCTION public.test_casc_twice(int) CASCADE;
+NOTICE:  drop cascades to column g of table test_casc
+-- Live columns of the source and of the audit table, by source attnum
+SELECT coalesce(s.attnum, a.slot) AS attnum, s.attname AS source_column, a.attname AS mirror
+FROM (SELECT attnum, attname FROM pg_attribute
+      WHERE attrelid = 'public.test_casc'::regclass AND attnum > 0 AND NOT attisdropped) s
+FULL JOIN (SELECT aud.attnum - off.attnum AS slot, aud.attname
+           FROM pg_attribute aud
+           JOIN pg_attribute off ON off.attrelid = aud.attrelid AND off.attname = 'audit_app_user_ip'
+           WHERE aud.attrelid = 'public.test_casc_audit'::regclass
+             AND aud.attnum > off.attnum AND NOT aud.attisdropped) a
+  ON a.slot = s.attnum
+ORDER BY 1;
+ attnum | source_column | mirror 
+--------+---------------+--------
+      1 | id            | id
+      5 | note          | note
+(2 rows)
+
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_casc';
+ ignore_columns 
+----------------
+ {}
+(1 row)
+
+-- The table is still audited, and a column added later lands on its slot
+INSERT INTO public.test_casc (id, note) VALUES (2, 'second');
+ALTER TABLE public.test_casc ADD COLUMN d int;
+UPDATE public.test_casc SET d = 7 WHERE id = 2;
+SELECT audit_operation, id, note, d FROM public.test_casc_audit ORDER BY audit_id;
+ audit_operation | id |  note  | d 
+-----------------+----+--------+---
+ I               |  1 | first  |  
+ I               |  2 | second |  
+ U               |  2 | second | 7
+(3 rows)
+
+SELECT pgaudix.disable('public.test_casc', drop_data := true);
+ disable 
+---------
+ 
+(1 row)
+
+DROP TABLE public.test_casc;
+-- ============================================================
+-- Test 95: an audit table restored out of alignment keeps its history
+-- ============================================================
+-- A dump taken with pgaudix older than 1.2.1 after a DROP ... CASCADE like
+-- test 94's (and before any other DDL on the table) holds the audit table
+-- with the dropped column's mirror: restored, every source column after it
+-- sits one attnum lower than its mirror. The first DDL sync, pg_restore's
+-- own ALTER TABLE ... ENABLE ALWAYS TRIGGER, then dropped the mirror that
+-- ended past the source's last column and renamed the dropped column's
+-- mirror onto its name: the history of "note" was lost, and the values of
+-- "gone" showed up as "note". Now the DML trigger is refused
+-- (trigger_check()), and the audit table is left for a rebuild. Simulated
+-- the way a restore leaves it: the source re-created without the dropped
+-- column (the guard row keeps ddl_sync() and drop_cleanup() out
+-- meanwhile), then each trigger with its ENABLE ALWAYS in one transaction,
+-- as pg_restore sends them. Verified ad hoc with pg_restore (-j 1 and -j 4)
+-- of a dump taken under 1.2.0: this error is reported for the table and
+-- the rest of the restore goes on; the rebuild below works on the result.
+CREATE TABLE public.test_misal (id int, gone int, note text);
+SELECT pgaudix.enable('public.test_misal');
+ enable 
+--------
+ 
+(1 row)
+
+INSERT INTO public.test_misal VALUES (1, 42, 'first');
+INSERT INTO pgaudix.ddl_guard VALUES (pg_backend_pid());
+DROP TABLE public.test_misal;
+CREATE TABLE public.test_misal (id int, note text);
+INSERT INTO public.test_misal VALUES (1, 'first');
+DELETE FROM pgaudix.ddl_guard WHERE pid = pg_backend_pid();
+BEGIN;
+CREATE TRIGGER pgaudix_audit_trigger AFTER INSERT OR UPDATE OR DELETE ON public.test_misal
+    FOR EACH ROW EXECUTE FUNCTION pgaudix.audit_trigger('"public"."test_misal_audit"');
+ERROR:  pgaudix: audit table public.test_misal_audit is out of alignment with public.test_misal: column note is mirrored at attnum 3 instead of 2 (restored from a dump taken with pgaudix older than 1.2.1 after DROP ... CASCADE dropped a column of the table); run pgaudix.disable('public.test_misal') (the audit table is kept), rename the audit table to keep its history, then run pgaudix.enable('public.test_misal') to rebuild it
+CONTEXT:  PL/pgSQL function pgaudix.check_alignment(oid,oid) line 52 at RAISE
+SQL statement "SELECT pgaudix.check_alignment(trg.tgrelid, trg.audit_oid)"
+PL/pgSQL function trigger_check() line 28 at PERFORM
+ALTER TABLE public.test_misal ENABLE ALWAYS TRIGGER pgaudix_audit_trigger;
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+COMMIT;
+BEGIN;
+CREATE TRIGGER pgaudix_truncate_trigger AFTER TRUNCATE ON public.test_misal
+    FOR EACH STATEMENT EXECUTE FUNCTION pgaudix.truncate_trigger('public', 'test_misal_audit');
+ALTER TABLE public.test_misal ENABLE ALWAYS TRIGGER pgaudix_truncate_trigger;
+COMMIT;
+-- The table is not audited, and its audit table is as it was dumped
+SELECT dml_trigger_exists, truncate_trigger_exists
+FROM pgaudix.status() WHERE source_table = 'test_misal';
+ dml_trigger_exists | truncate_trigger_exists 
+--------------------+-------------------------
+ f                  | t
+(1 row)
+
+SELECT audit_operation,
+       to_jsonb(a) - ARRAY(SELECT unnest(pgaudix.reserved_columns())::text) AS mirrors
+FROM public.test_misal_audit a ORDER BY audit_id;
+ audit_operation |                mirrors                 
+-----------------+----------------------------------------
+ I               | {"id": 1, "gone": 42, "note": "first"}
+(1 row)
+
+-- Rebuilt as the message says, the old log kept aside
+SELECT pgaudix.disable('public.test_misal');
+ disable 
+---------
+ 
+(1 row)
+
+ALTER TABLE public.test_misal_audit RENAME TO test_misal_audit_old;
+SELECT pgaudix.enable('public.test_misal');
+ enable 
+--------
+ 
+(1 row)
+
+INSERT INTO public.test_misal VALUES (2, 'second');
+ALTER TABLE public.test_misal ADD COLUMN extra int;
+UPDATE public.test_misal SET extra = 1 WHERE id = 2;
+SELECT audit_operation, id, note, extra FROM public.test_misal_audit ORDER BY audit_id;
+ audit_operation | id |  note  | extra 
+-----------------+----+--------+-------
+ I               |  2 | second |      
+ U               |  2 | second |     1
+(2 rows)
+
+SELECT audit_operation,
+       to_jsonb(a) - ARRAY(SELECT unnest(pgaudix.reserved_columns())::text) AS mirrors
+FROM public.test_misal_audit_old a ORDER BY audit_id;
+ audit_operation |                mirrors                 
+-----------------+----------------------------------------
+ I               | {"id": 1, "gone": 42, "note": "first"}
+(1 row)
+
+SELECT pgaudix.disable('public.test_misal', drop_data := true);
+ disable 
+---------
+ 
+(1 row)
+
+DROP TABLE public.test_misal, public.test_misal_audit_old;
+-- ============================================================
+-- Test 96: the same audit table restored by psql from a plain-text dump
+-- ============================================================
+-- psql runs a plain-text dump one statement at a time, so refusing the
+-- ENABLE ALWAYS was not enough: the DML trigger was already created, and
+-- the table stayed audited over its audit table out of alignment. Its DDL
+-- could not be refused for long: once a column is added, renamed or
+-- dropped, nothing shows the audit table out of alignment any more, and a
+-- RENAME COLUMN of "note" dropped the history of "note" and showed the
+-- values of "gone" under the new name. Now the CREATE TRIGGER itself is
+-- refused, as in test 95: the table is unaudited, and its DDL leaves its
+-- audit table alone. Simulated like test 95, one statement at a time;
+-- verified ad hoc with a plain-text dump (pg_dump -Fp) of a database under
+-- 1.2.0 run by psql.
+CREATE DOMAIN public.test_misal2_dom AS text;
+CREATE TABLE public.test_misal2 (id int, gone int, note public.test_misal2_dom);
+SELECT pgaudix.enable('public.test_misal2');
+ enable 
+--------
+ 
+(1 row)
+
+INSERT INTO public.test_misal2 VALUES (1, 42, 'first');
+INSERT INTO pgaudix.ddl_guard VALUES (pg_backend_pid());
+DROP TABLE public.test_misal2;
+CREATE TABLE public.test_misal2 (id int, note public.test_misal2_dom);
+INSERT INTO public.test_misal2 VALUES (1, 'first');
+DELETE FROM pgaudix.ddl_guard WHERE pid = pg_backend_pid();
+CREATE TRIGGER pgaudix_audit_trigger AFTER INSERT OR UPDATE OR DELETE ON public.test_misal2
+    FOR EACH ROW EXECUTE FUNCTION pgaudix.audit_trigger('"public"."test_misal2_audit"');
+ERROR:  pgaudix: audit table public.test_misal2_audit is out of alignment with public.test_misal2: column note is mirrored at attnum 3 instead of 2 (restored from a dump taken with pgaudix older than 1.2.1 after DROP ... CASCADE dropped a column of the table); run pgaudix.disable('public.test_misal2') (the audit table is kept), rename the audit table to keep its history, then run pgaudix.enable('public.test_misal2') to rebuild it
+CONTEXT:  PL/pgSQL function pgaudix.check_alignment(oid,oid) line 52 at RAISE
+SQL statement "SELECT pgaudix.check_alignment(trg.tgrelid, trg.audit_oid)"
+PL/pgSQL function trigger_check() line 28 at PERFORM
+ALTER TABLE public.test_misal2 ENABLE ALWAYS TRIGGER pgaudix_audit_trigger;
+ERROR:  trigger "pgaudix_audit_trigger" for table "test_misal2" does not exist
+CREATE TRIGGER pgaudix_truncate_trigger AFTER TRUNCATE ON public.test_misal2
+    FOR EACH STATEMENT EXECUTE FUNCTION pgaudix.truncate_trigger('public', 'test_misal2_audit');
+ALTER TABLE public.test_misal2 ENABLE ALWAYS TRIGGER pgaudix_truncate_trigger;
+SELECT tgname, tgenabled FROM pg_trigger
+WHERE tgrelid = 'public.test_misal2'::regclass AND NOT tgisinternal ORDER BY 1;
+          tgname          | tgenabled 
+--------------------------+-----------
+ pgaudix_truncate_trigger | A
+(1 row)
+
+-- Not audited; its DDL, a DROP ... CASCADE included, leaves the audit table
+-- as it was dumped
+INSERT INTO public.test_misal2 VALUES (2, 'second');
+ALTER TABLE public.test_misal2 RENAME COLUMN note TO note2;
+ALTER TABLE public.test_misal2 ADD COLUMN extra int;
+DROP DOMAIN public.test_misal2_dom CASCADE;
+NOTICE:  drop cascades to column note2 of table test_misal2
+SELECT audit_operation,
+       to_jsonb(a) - ARRAY(SELECT unnest(pgaudix.reserved_columns())::text) AS mirrors
+FROM public.test_misal2_audit a ORDER BY audit_id;
+ audit_operation |                mirrors                 
+-----------------+----------------------------------------
+ I               | {"id": 1, "gone": 42, "note": "first"}
+(1 row)
+
+-- Rebuilt as the message says, the old log kept aside
+SELECT pgaudix.disable('public.test_misal2');
+ disable 
+---------
+ 
+(1 row)
+
+ALTER TABLE public.test_misal2_audit RENAME TO test_misal2_audit_old;
+SELECT pgaudix.enable('public.test_misal2');
+ enable 
+--------
+ 
+(1 row)
+
+INSERT INTO public.test_misal2 VALUES (3, 7);
+SELECT audit_operation,
+       to_jsonb(a) - ARRAY(SELECT unnest(pgaudix.reserved_columns())::text) AS mirrors
+FROM public.test_misal2_audit a ORDER BY audit_id;
+ audit_operation |        mirrors        
+-----------------+-----------------------
+ I               | {"id": 3, "extra": 7}
+(1 row)
+
+SELECT audit_operation,
+       to_jsonb(a) - ARRAY(SELECT unnest(pgaudix.reserved_columns())::text) AS mirrors
+FROM public.test_misal2_audit_old a ORDER BY audit_id;
+ audit_operation |                mirrors                 
+-----------------+----------------------------------------
+ I               | {"id": 1, "gone": 42, "note": "first"}
+(1 row)
+
+SELECT pgaudix.disable('public.test_misal2', drop_data := true);
+ disable 
+---------
+ 
+(1 row)
+
+DROP TABLE public.test_misal2, public.test_misal2_audit_old;
+-- ============================================================
+-- Test 97: set_ignore_columns() on a NULL or missing table
+-- ============================================================
+-- The table's name went into LOCK TABLE as text: a NULL (or an OID with no
+-- relation) left a syntax error. Now it fails like enable() and disable().
+SELECT pgaudix.set_ignore_columns(NULL, '{a}');
+ERROR:  pgaudix: relation <NULL> does not exist
+CONTEXT:  PL/pgSQL function set_ignore_columns(regclass,name[]) line 9 at RAISE
+SELECT pgaudix.set_ignore_columns(0, NULL);
+ERROR:  pgaudix: relation 0 does not exist
+CONTEXT:  PL/pgSQL function set_ignore_columns(regclass,name[]) line 9 at RAISE
 -- Re-create test_orders for final cleanup block
 CREATE TABLE public.test_orders (
     id      serial PRIMARY KEY,

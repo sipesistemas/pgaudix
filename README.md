@@ -57,13 +57,13 @@ Every release publishes the official `postgres` image (Debian) with pgaudix inst
 
 | Tag                        | Points to                                |
 |----------------------------|------------------------------------------|
-| `ghcr.io/sipesistemas/pgaudix:<version>-pg<major>` | that release, e.g. `1.0.0-pg18` |
+| `ghcr.io/sipesistemas/pgaudix:<version>-pg<major>` | that release, e.g. `1.2.1-pg18` |
 | `ghcr.io/sipesistemas/pgaudix:pg<major>`           | the latest release for that major |
 
 Majors: 18 and 19. The image behaves exactly like `postgres:<major>` (same environment variables, entrypoint and data directory); the extension is installed but not created, so run `CREATE EXTENSION pgaudix;` in each database (or in `template1`, or from a script in `/docker-entrypoint-initdb.d/`).
 
 ```bash
-docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres ghcr.io/sipesistemas/pgaudix:1.0.0-pg18
+docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres ghcr.io/sipesistemas/pgaudix:1.2.1-pg18
 ```
 
 docker-compose:
@@ -71,7 +71,7 @@ docker-compose:
 ```yaml
 services:
   db:
-    image: ghcr.io/sipesistemas/pgaudix:1.0.0-pg18
+    image: ghcr.io/sipesistemas/pgaudix:1.2.1-pg18
     environment:
       POSTGRES_PASSWORD: postgres
     ports:
@@ -82,7 +82,7 @@ Testcontainers (.NET, `Testcontainers.PostgreSql`):
 
 ```csharp
 var postgres = new PostgreSqlBuilder()
-    .WithImage("ghcr.io/sipesistemas/pgaudix:1.0.0-pg18")
+    .WithImage("ghcr.io/sipesistemas/pgaudix:1.2.1-pg18")
     .Build();
 ```
 
@@ -167,7 +167,7 @@ How it behaves:
 - Columns are kept by name and follow DDL: `RENAME COLUMN` keeps an ignored column ignored under its new name; `DROP COLUMN` removes it from the list (a column added later with the same name is compared). Dropping the last ignored column leaves `'{}'`: no-op UPDATEs stay filtered; pass `NULL` to turn the filter off.
 - Each name must be an existing column of the table (duplicates are removed, the list is kept in column order). Changing the filter requires owning the table, like `enable()`.
 - `set_ignore_columns()` takes effect at once in its own session and, when its transaction commits, in every other session (each backend caches the filter with its audit plan and is told to rebuild it; a transaction already running there picks it up by its next transaction at the latest). A rollback undoes it.
-- The filter is stored in the registry (`pgaudix.monitored_tables.ignore_columns`) and survives `pg_dump` / restore. `status()` does not show it (its result columns are unchanged since 1.1.0); query the registry instead: `SELECT source_schema, source_table, ignore_columns FROM pgaudix.monitored_tables`.
+- The filter is stored in the registry (`pgaudix.monitored_tables.ignore_columns`) and survives `pg_dump` / restore. `status()` does not show it (its result columns are unchanged since 1.1.0); query the registry instead: `SELECT source_schema, source_table, ignore_columns FROM pgaudix.monitored_tables` (a role other than a superuser needs `SELECT` on it, see *Privileges*).
 
 Cost: comparing a row that turns out to be changed adds about 0.1–0.2 µs to the ~8 µs an audited UPDATE costs; a skipped UPDATE costs about 0.5 µs instead of the full audit INSERT (see *Benchmark*).
 
@@ -321,6 +321,8 @@ GRANT EXECUTE ON FUNCTION pgaudix.enable(regclass),
                           pgaudix.set_ignore_columns(regclass, name[]),
                           pgaudix.disable(regclass, boolean),
                           pgaudix.status() TO app_admin;
+-- Optional: read the registry (to see each table's UPDATE filter)
+GRANT SELECT ON pgaudix.monitored_tables TO app_admin;
 ```
 
 Audit tables are owned by the extension owner. Grant `SELECT` on `<table>_audit` explicitly to whoever needs to read the log.
@@ -330,19 +332,22 @@ Audit tables are owned by the extension owner. Grant `SELECT` on `<table>_audit`
 Install the new release files and run, in each database that has the extension:
 
 ```sql
-ALTER EXTENSION pgaudix UPDATE TO '1.2.0';
+ALTER EXTENSION pgaudix UPDATE TO '1.2.1';
 ```
 
-From 1.0.0 the update runs through 1.1.0 automatically. Install the new shared library before running it (the 1.2.0 SQL needs it; the new library also keeps working with the older SQL until the update runs, with no UPDATE filter).
+From 1.0.0 or 1.1.0 the update runs through the versions in between automatically. Install the new shared library before running it (the 1.2.x SQL needs it; the new library also keeps working with the older SQL until the update runs, with no UPDATE filter).
 
 There is no downgrade: a dump taken from a 1.2.0 database restores only into a server with pgaudix 1.2.0 or later (restoring it into 1.1.0 fails on the `ignore_columns` column of the registry, and `psql` would carry on without the registrations).
 
+- **1.2.0 → 1.2.1**: bug fixes, same API and registry. A source column dropped by `DROP DOMAIN` / `DROP COLLATION` / `DROP FUNCTION ... CASCADE` (a domain column, a column with that collation, a generated column using that function) used to leave its mirror in the audit table; the update drops those mirrors, with their history, as any later DDL on the table would have (a `WARNING` names each one). `pg_restore -j` no longer deadlocks. A new event trigger, `pgaudix_trigger_check` (on `CREATE TRIGGER`), guards restores of dumps taken with older versions: see *Backup and restore*.
 - **1.1.0 → 1.2.0**: existing registrations get `ignore_columns = NULL`, so they keep recording every UPDATE. GRANTs on `enable(regclass)` and `enable(regclass, name)` are kept; `enable(regclass, name, name[])` and `set_ignore_columns(regclass, name[])` are new, so grant them separately.
 - **1.0.0 → 1.1.0**: existing registrations keep their audit tables next to their sources, and GRANTs on `enable(regclass)` are kept. `enable(regclass, name)` is new, so grant it separately.
 
 ### Backup and restore
 
 The registry is dumped by `pg_dump` together with the audit tables and triggers. After a restore, pgaudix re-resolves the tables by name on first use (also when an old OID was reused by an unrelated table in the new cluster), so `status()`, `disable()` and DDL sync keep working without manual steps. A registration whose source table was not restored is kept as an orphan (`status()` shows it without a DML trigger); `pgaudix.disable('schema.table', drop_data := true)` removes it, and is required before a new table of that name can be enabled or a monitored table renamed to it. Its audit table is never removed on its own: dropping an unrelated table that carries the orphan's name leaves it alone, because only a table that carries the pgaudix DML trigger for that audit table is treated as its source. For the same reason a source that lost its trigger (a restore without the extension's shared library) and is then dropped leaves its registration and audit table behind for `disable()`.
+
+Dumps taken with pgaudix 1.2.0 or older: if a column of an audited table was dropped by `DROP DOMAIN` / `DROP COLLATION` / `DROP FUNCTION ... CASCADE` and the table saw no DDL between that and the dump, its audit table was dumped with the dropped column's mirror, and restores with its columns out of line with the source's. Before 1.2.1 the restore then mixed up the history of the columns after it. Now the restore of that table's DML trigger fails with an error that names the table (the rest of the restore goes on, unless it stops at the first error or runs as a single transaction; a plain-text dump run by `psql` also reports that the trigger does not exist when it enables it), leaving the table unaudited and its audit table as dumped: DDL on the table no longer touches it. Rebuild it as the error says: `pgaudix.disable('schema.table')` (the audit table is kept), rename the audit table to keep its history, then `pgaudix.enable('schema.table')`. Updating the database to 1.2.1 before taking the dump avoids it.
 
 ## Development
 
@@ -388,10 +393,12 @@ pgaudix/
 │   └── smoke-test.sh           # CREATE EXTENSION check against an image
 ├── Makefile                    # PGXS build system
 ├── pgaudix.control            # Extension metadata
-├── pgaudix--1.2.0.sql         # SQL install script (PL/pgSQL functions, event triggers)
+├── pgaudix--1.2.1.sql         # SQL install script (PL/pgSQL functions, event triggers)
+├── pgaudix--1.2.0--1.2.1.sql  # Upgrade script from 1.2.0
 ├── pgaudix--1.1.0--1.2.0.sql  # Upgrade script from 1.1.0
 ├── pgaudix--1.0.0--1.1.0.sql  # Upgrade script from 1.0.0
-├── pgaudix--1.1.0.sql         # Install scripts of previous releases (kept, never edited)
+├── pgaudix--1.2.0.sql         # Install scripts of previous releases (kept, never edited)
+├── pgaudix--1.1.0.sql
 ├── pgaudix--1.0.0.sql
 ├── install.sh / install.bat   # Install a release build (Linux, Windows)
 ├── src/
@@ -401,7 +408,7 @@ pgaudix/
 │   ├── bench.sql                   # Benchmark (make bench)
 │   ├── sql/
 │   │   ├── pgaudix_test.sql        # Regression test input
-│   │   ├── pgaudix_upgrade.sql     # ALTER EXTENSION UPDATE 1.0.0 -> 1.1.0 -> 1.2.0
+│   │   ├── pgaudix_upgrade.sql     # ALTER EXTENSION UPDATE 1.0.0 -> 1.1.0 -> 1.2.0 -> 1.2.1
 │   │   └── pgaudix_generated.sql   # PostgreSQL 18+ only (virtual generated columns)
 │   └── expected/
 │       ├── pgaudix_test.out
@@ -451,7 +458,7 @@ Why: a logical backup/restore (`pg_dump` / `pg_restore`) of such tables is not s
 - TRUNCATE is audited at the statement level (operation `T`) but individual row values cannot be captured (PostgreSQL limitation)
 - Source columns starting with `audit_` will work but may cause confusion when reading the audit table; the nine metadata names themselves (see `pgaudix.reserved_columns()`) are rejected
 - The audit table reserves one column slot per source attnum (dropped columns included) plus 9 metadata columns, so the source's highest attnum must be at most 1591 (PostgreSQL limit is 1600)
-- Dropping a source column drops the mirrored column and its history; dropping a source table drops its audit table (use `disable()` first to keep the data)
+- Dropping a source column drops the mirrored column and its history (also when the column goes with a `DROP DOMAIN` / `COLLATION` / `FUNCTION ... CASCADE`); dropping a source table drops its audit table (use `disable()` first to keep the data)
 - Partitioned tables and table inheritance are not supported (see above)
 - `audit_user` is `session_user`; actions performed after `SET ROLE` are attributed to the login role (use `audit_app_user` to identify the acting user)
 - The Windows build is compiled with MSYS2/mingw and tested against the MSYS2 PostgreSQL; loading it into an EDB (MSVC) installation has not been verified
