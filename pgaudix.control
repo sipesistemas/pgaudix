@@ -1,5 +1,5 @@
 comment = 'Automatic table auditing with column mirroring and DDL sync'
-default_version = '1.2.1'
+default_version = '1.2.2'
 module_pathname = '$libdir/pgaudix'
 relocatable = false
 schema = pgaudix

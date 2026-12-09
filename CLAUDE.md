@@ -20,8 +20,8 @@ Native C PostgreSQL extension for automatic table auditing using PGXS build syst
 ## Key Files
 
 - `src/pgaudix.c` — C DML trigger function using SPI
-- `pgaudix--1.2.1.sql` — full SQL install script for fresh installs (current version)
-- `pgaudix--1.2.0--1.2.1.sql`, `pgaudix--1.1.0--1.2.0.sql` and `pgaudix--1.0.0--1.1.0.sql` — upgrade deltas (1.2.0 → 1.2.1 also drops the mirrors left live by the CASCADE bug); `pgaudix--1.2.0.sql`, `pgaudix--1.1.0.sql` and `pgaudix--1.0.0.sql` are previous releases, kept as is
+- `pgaudix--1.2.2.sql` — full SQL install script for fresh installs (current version)
+- `pgaudix--1.2.1--1.2.2.sql`, `pgaudix--1.2.0--1.2.1.sql`, `pgaudix--1.1.0--1.2.0.sql` and `pgaudix--1.0.0--1.1.0.sql` — upgrade deltas (1.2.0 → 1.2.1 also drops the mirrors left live by the CASCADE bug); `pgaudix--1.2.1.sql`, `pgaudix--1.2.0.sql`, `pgaudix--1.1.0.sql` and `pgaudix--1.0.0.sql` are previous releases, kept as is
 - Future versions: ship a full `pgaudix--X.Y.Z.sql` plus a `pgaudix--<previous>--X.Y.Z.sql` delta; never rewrite a released script in place. `test/sql/pgaudix_upgrade.sql` checks that the upgraded catalog matches a fresh install
 - Releasing: no manual tag. Merging into `main` a change of `default_version` in `pgaudix.control` (with its scripts) makes `.github/workflows/release.yml` build and test the packages and the Docker image and then create the GitHub Release with tag `v<default_version>`; pushes that keep the version stop at its first job
 - `Makefile` — PGXS build (`make USE_PGXS=1`)
@@ -35,7 +35,7 @@ Native C PostgreSQL extension for automatic table auditing using PGXS build syst
 - `pgaudix.set_ignore_columns(target_table regclass, ignore_columns name[])` — Change the UPDATE filter of a monitored table (owner check, validation, cache invalidation)
 - `pgaudix.disable(target_table regclass, drop_data bool DEFAULT false)` — Stop auditing
 - `pgaudix.status()` — List all monitored tables with integrity flags
-- Internal helpers (not for users): `heal_registry()`, `sync_partition_triggers()`, `audit_type()`, `check_table_owner()`, `invoker()`, `check_alignment(source, audit)` (raises when the audit table was restored out of alignment; used by `trigger_check()` and `ddl_sync()`), `rebuild_hint()` (the disable → rename → enable advice of the alignment errors), `reserved_columns()` (single list of the metadata column names used by `enable()` and `ddl_sync()`), `audit_name()` (source name → audit name, rejects names that would truncate at 63 bytes; used by `enable()` and the RENAME pre-pass), `audit_tgarg()` (the force-quoted `"schema"."table"` DML trigger argument, used by `enable()`, the pre-pass and `is_source_of()`), `is_source_of(rel, audit_schema, audit_table)` (does `rel` carry our DML trigger naming that audit table; the single definition of "this relation is this registration's source"), `ignore_columns_of()` (validates and normalizes an ignore list), `invalidate_plan_cache()` (C; relcache invalidation of a source), `column_attnum()` (C; attnum of a live column via the syscache, so validation under REPEATABLE READ sees the current catalog)
+- Internal helpers (not for users): `heal_registry()`, `sync_partition_triggers()`, `audit_type()`, `check_table_owner()`, `invoker()`, `check_alignment(source, audit)` (raises when the audit table was restored out of alignment; used by `trigger_check()` and `ddl_sync()`), `rebuild_hint()` (the disable → rename → enable advice of the alignment errors; the `enable()` call carries the registration's pinned audit schema and ignore list, so following it registers the table as it was), `reserved_columns()` (single list of the metadata column names used by `enable()` and `ddl_sync()`), `audit_name()` (source name → audit name, rejects names that would truncate at 63 bytes; used by `enable()` and the RENAME pre-pass), `audit_tgarg()` (the force-quoted `"schema"."table"` DML trigger argument, used by `enable()`, the pre-pass and `is_source_of()`), `is_source_of(rel, audit_schema, audit_table)` (does `rel` carry our DML trigger naming that audit table; the single definition of "this relation is this registration's source"), `ignore_columns_of()` (validates and normalizes an ignore list), `invalidate_plan_cache()` (C; relcache invalidation of a source), `column_attnum()` (C; attnum of a live column via the syscache, so validation under REPEATABLE READ sees the current catalog)
 
 ## Conventions
 
@@ -44,7 +44,7 @@ Native C PostgreSQL extension for automatic table auditing using PGXS build syst
 - `audit_app_user` and `audit_app_user_ip` (both `text`) come from the `pgaudix.app_user` / `pgaudix.app_user_ip` GUCs that the application sets per transaction (`SET LOCAL`); NULL when unset (`NULLIF(..., '')`, because `current_setting(..., true)` returns `''` once the GUC was ever set in the session)
 - Mirrored columns keep their original names
 - Extension schema: `pgaudix`
-- Version: 1.2.1 (upgrade path 1.0.0 -> 1.1.0 -> 1.2.0 -> 1.2.1; none from the 0.x pre-releases)
+- Version: 1.2.2 (upgrade path 1.0.0 -> 1.1.0 -> 1.2.0 -> 1.2.1 -> 1.2.2; none from the 0.x pre-releases)
 
 ## Development Environment
 
