@@ -1,4 +1,4 @@
--- pgaudix upgrade path: 1.0.0 -> 1.1.0 -> 1.2.0 -> 1.2.1
+-- pgaudix upgrade path: 1.0.0 -> 1.1.0 -> 1.2.0 -> 1.2.1 -> 1.2.2
 CREATE EXTENSION pgaudix VERSION '1.0.0';
 CREATE TABLE public.test_upg (id int PRIMARY KEY, name text);
 SELECT pgaudix.enable('public.test_upg');
@@ -164,9 +164,34 @@ ORDER BY attnum;
  note
 (3 rows)
 
+-- The same with the audit table in a schema of its own
+CREATE SCHEMA audit;
+CREATE DOMAIN public.test_upg_dom5 AS int;
+CREATE TABLE public.test_upg5 (id int, d public.test_upg_dom5, note text);
+SELECT pgaudix.enable('public.test_upg5', 'audit');
+ enable 
+--------
+ 
+(1 row)
+
+INSERT INTO public.test_upg5 VALUES (1, 42, 'first');
+DROP DOMAIN public.test_upg_dom5 CASCADE;
+NOTICE:  drop cascades to column d of table test_upg5
+SELECT attname AS mirror FROM pg_attribute
+WHERE attrelid = 'audit.test_upg5_audit'::regclass AND attnum > 0 AND NOT attisdropped
+  AND attname <> ALL (pgaudix.reserved_columns())
+ORDER BY attnum;
+ mirror 
+--------
+ id
+ d
+ note
+(3 rows)
+
 -- 1.2.0 -> 1.2.1
 ALTER EXTENSION pgaudix UPDATE TO '1.2.1';
 WARNING:  pgaudix: dropping column d of audit table public.test_upg4_audit and its history: the column no longer exists in public.test_upg4
+WARNING:  pgaudix: dropping column d of audit table audit.test_upg5_audit and its history: the column no longer exists in public.test_upg5
 SELECT extversion FROM pg_extension WHERE extname = 'pgaudix';
  extversion 
 ------------
@@ -191,7 +216,39 @@ SELECT audit_operation, id, note FROM public.test_upg4_audit ORDER BY audit_id;
  I               |  2 | second
 (2 rows)
 
--- The upgraded catalog matches a fresh 1.2.1 install
+SELECT attname AS mirror FROM pg_attribute
+WHERE attrelid = 'audit.test_upg5_audit'::regclass AND attnum > 0 AND NOT attisdropped
+  AND attname <> ALL (pgaudix.reserved_columns())
+ORDER BY attnum;
+ mirror 
+--------
+ id
+ note
+(2 rows)
+
+INSERT INTO public.test_upg5 VALUES (2, 'second');
+SELECT audit_operation, id, note FROM audit.test_upg5_audit ORDER BY audit_id;
+ audit_operation | id |  note  
+-----------------+----+--------
+ I               |  1 | first
+ I               |  2 | second
+(2 rows)
+
+-- 1.2.1 -> 1.2.2: the rebuild advice keeps the audit schema
+ALTER EXTENSION pgaudix UPDATE TO '1.2.2';
+SELECT extversion FROM pg_extension WHERE extname = 'pgaudix';
+ extversion 
+------------
+ 1.2.2
+(1 row)
+
+SELECT pgaudix.rebuild_hint('public', 'test_upg5') AS hint;
+                                                                                       hint                                                                                        
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ run pgaudix.disable('public.test_upg5') (the audit table is kept), rename the audit table to keep its history, then run pgaudix.enable('public.test_upg5', 'audit') to rebuild it
+(1 row)
+
+-- The upgraded catalog matches a fresh 1.2.2 install
 REVOKE EXECUTE ON FUNCTION pgaudix.enable(regclass) FROM pgaudix_test_upg;
 REVOKE EXECUTE ON FUNCTION pgaudix.enable(regclass, name) FROM pgaudix_test_upg;
 CREATE TEMP TABLE upgraded AS
@@ -232,8 +289,15 @@ SELECT pgaudix.disable('public.test_upg4', drop_data := true);
  
 (1 row)
 
-DROP TABLE test_upg_src.test_upg, public.test_upg2, public.test_upg3, public.test_upg4;
-DROP SCHEMA test_upg_src, test_upg_aud;
+SELECT pgaudix.disable('public.test_upg5', drop_data := true);
+ disable 
+---------
+ 
+(1 row)
+
+DROP TABLE test_upg_src.test_upg, public.test_upg2, public.test_upg3, public.test_upg4,
+           public.test_upg5;
+DROP SCHEMA test_upg_src, test_upg_aud, audit;
 REVOKE ALL ON SCHEMA pgaudix FROM pgaudix_test_upg;
 DROP EXTENSION pgaudix;
 DROP ROLE pgaudix_test_upg;
@@ -241,7 +305,7 @@ CREATE EXTENSION pgaudix;
 SELECT extversion FROM pg_extension WHERE extname = 'pgaudix';
  extversion 
 ------------
- 1.2.1
+ 1.2.2
 (1 row)
 
 SELECT coalesce(u.proname, f.proname) AS proname, coalesce(u.args, f.args) AS args,

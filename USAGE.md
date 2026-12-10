@@ -53,7 +53,7 @@ Values are compared byte for byte; `NULL` -> value and value -> `NULL` count as 
 ## Upgrade
 
 ```sql
-ALTER EXTENSION pgaudix UPDATE TO '1.2.1';
+ALTER EXTENSION pgaudix UPDATE TO '1.2.2';
 ```
 
 ## Disable auditing

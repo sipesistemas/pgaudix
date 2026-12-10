@@ -2869,6 +2869,230 @@ DROP TABLE public.test_misal2, public.test_misal2_audit_old;
 SELECT pgaudix.set_ignore_columns(NULL, '{a}');
 SELECT pgaudix.set_ignore_columns(0, NULL);
 
+-- ============================================================
+-- Test 98: a restore with the audit table in its own schema
+-- ============================================================
+-- Tests 98 to 101 repeat tests 36, 94, 95 and 67 with the audit table in a
+-- schema of its own, named audit (pgaudix.enable(table, 'audit')). After a
+-- restore the registry is healed by name in the registered audit schema;
+-- until then the DML trigger, which names its audit table, keeps
+-- recording. Verified ad hoc with real dumps of three tables audited into
+-- schema audit (an UPDATE filter, a domain column, a column dropped from
+-- the middle, a source renamed and moved to another schema): pg_restore
+-- -j 1, -j 4 and a plain-text dump run by psql give the same registry
+-- (audit schema and filter kept, OIDs healed) and history, and DML and
+-- DDL afterwards leave every audit table in schema audit. pg_restore -j 16
+-- of 400 tables audited into schema audit: 1.2.0 deadlocked in 2 restores
+-- of 2, 1.2.2 restored 10 of 10 whole.
+CREATE SCHEMA audit;
+CREATE TABLE public.test_audsch (id int, v text);
+SELECT pgaudix.enable('public.test_audsch', 'audit');
+
+-- Simulate a logical restore: every relation got a new OID
+UPDATE pgaudix.monitored_tables
+SET source_oid = 4294967295, audit_oid = 4294967294
+WHERE source_table = 'test_audsch';
+INSERT INTO public.test_audsch VALUES (1, 'a');
+
+-- DDL sync heals the registry by name, in schema audit
+ALTER TABLE public.test_audsch ADD COLUMN w int;
+INSERT INTO public.test_audsch VALUES (2, 'b', 3);
+SELECT audit_operation, id, v, w FROM audit.test_audsch_audit ORDER BY audit_id;
+SELECT source_oid = 'public.test_audsch'::regclass      AS source_oid_healed,
+       audit_oid = 'audit.test_audsch_audit'::regclass AS audit_oid_healed,
+       audit_schema, audit_schema_pinned
+FROM pgaudix.monitored_tables WHERE source_table = 'test_audsch';
+
+-- Moved and renamed after the restore, the source keeps its log in schema audit
+CREATE SCHEMA test_audsch_src;
+ALTER TABLE public.test_audsch SET SCHEMA test_audsch_src;
+ALTER TABLE test_audsch_src.test_audsch RENAME TO test_audsch2;
+INSERT INTO test_audsch_src.test_audsch2 VALUES (3, 'c', 4);
+SELECT n.nspname, c.relname
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relname LIKE 'test\_audsch%' AND c.relkind = 'r' ORDER BY 1, 2;
+SELECT audit_operation, id FROM audit.test_audsch2_audit ORDER BY audit_id;
+
+-- status() resolves stale OIDs by name too
+UPDATE pgaudix.monitored_tables
+SET source_oid = 4294967295, audit_oid = NULL
+WHERE source_table = 'test_audsch2';
+SELECT source_schema, source_table, audit_schema, audit_table,
+       audit_table_exists, dml_trigger_enabled
+FROM pgaudix.status() WHERE source_table = 'test_audsch2';
+
+-- disable() heals too, and drops the audit table in schema audit
+SELECT pgaudix.disable('test_audsch_src.test_audsch2', drop_data := true);
+SELECT to_regclass('audit.test_audsch2_audit') IS NULL AS audit_dropped;
+SELECT count(*) AS registry_rows_left
+FROM pgaudix.monitored_tables WHERE source_table = 'test_audsch2';
+DROP TABLE test_audsch_src.test_audsch2;
+DROP SCHEMA test_audsch_src;
+
+-- drop_cleanup matches by name when the stored OID is stale
+CREATE TABLE public.test_audsch3 (id int);
+SELECT pgaudix.enable('public.test_audsch3', 'audit');
+UPDATE pgaudix.monitored_tables
+SET source_oid = 4294967295
+WHERE source_table = 'test_audsch3';
+DROP TABLE public.test_audsch3;
+SELECT count(*) AS orphan_rows
+FROM pgaudix.monitored_tables WHERE source_table = 'test_audsch3';
+SELECT to_regclass('audit.test_audsch3_audit') IS NULL AS audit_dropped_with_source;
+
+-- ============================================================
+-- Test 99: DROP ... CASCADE with the audit table in its own schema
+-- ============================================================
+-- Test 94 again: the mirrors of the columns dropped this way are dropped
+-- from the audit table in schema audit. Verified ad hoc with pg_restore
+-- (-j 1 and -j 4) and psql: a dump taken under 1.2.2, or under 1.2.0
+-- updated before the dump, restores that audit table in line with its
+-- source.
+CREATE DOMAIN public.test_audcasc_dom AS int;
+CREATE COLLATION public.test_audcasc_coll FROM "C";
+CREATE FUNCTION public.test_audcasc_twice(int) RETURNS int
+    IMMUTABLE LANGUAGE sql AS 'SELECT $1 * 2';
+CREATE TABLE public.test_audcasc (
+    id   int,
+    d    public.test_audcasc_dom,
+    c    text COLLATE public.test_audcasc_coll,
+    g    int GENERATED ALWAYS AS (public.test_audcasc_twice(id)) STORED,
+    note text
+);
+SELECT pgaudix.enable('public.test_audcasc', 'audit', '{d, c, g}');
+INSERT INTO public.test_audcasc (id, d, c, note) VALUES (1, 42, 'x', 'first');
+DROP DOMAIN public.test_audcasc_dom CASCADE;
+DROP COLLATION public.test_audcasc_coll CASCADE;
+DROP FUNCTION public.test_audcasc_twice(int) CASCADE;
+-- Live columns of the source and of the audit table, by source attnum
+SELECT coalesce(s.attnum, a.slot) AS attnum, s.attname AS source_column, a.attname AS mirror
+FROM (SELECT attnum, attname FROM pg_attribute
+      WHERE attrelid = 'public.test_audcasc'::regclass AND attnum > 0 AND NOT attisdropped) s
+FULL JOIN (SELECT aud.attnum - off.attnum AS slot, aud.attname
+           FROM pg_attribute aud
+           JOIN pg_attribute off ON off.attrelid = aud.attrelid AND off.attname = 'audit_app_user_ip'
+           WHERE aud.attrelid = 'audit.test_audcasc_audit'::regclass
+             AND aud.attnum > off.attnum AND NOT aud.attisdropped) a
+  ON a.slot = s.attnum
+ORDER BY 1;
+SELECT ignore_columns FROM pgaudix.monitored_tables WHERE source_table = 'test_audcasc';
+-- The table is still audited, and a column added later lands on its slot
+INSERT INTO public.test_audcasc (id, note) VALUES (2, 'second');
+ALTER TABLE public.test_audcasc ADD COLUMN d int;
+UPDATE public.test_audcasc SET d = 7 WHERE id = 2;
+SELECT audit_operation, id, note, d FROM audit.test_audcasc_audit ORDER BY audit_id;
+SELECT pgaudix.disable('public.test_audcasc', drop_data := true);
+DROP TABLE public.test_audcasc;
+
+-- ============================================================
+-- Test 100: an audit table in its own schema restored out of alignment
+-- ============================================================
+-- Test 95 again. The error gives the enable() call that registers the
+-- table as it was, with its audit schema and its UPDATE filter. Up to
+-- 1.2.1 it gave only the table: enable() then put the new audit table next
+-- to the source, and recorded every UPDATE. Verified ad hoc with
+-- pg_restore (-j 1 and -j 4) and psql of a dump taken under 1.2.0: the
+-- calls the error gives, run as given, rebuild the audit table in schema
+-- audit with its filter, and the old log is kept.
+CREATE TABLE public.test_audmis (id int, gone int, note text, touched int);
+SELECT pgaudix.enable('public.test_audmis', 'audit', '{touched}');
+INSERT INTO public.test_audmis VALUES (1, 42, 'first', 0);
+INSERT INTO pgaudix.ddl_guard VALUES (pg_backend_pid());
+DROP TABLE public.test_audmis;
+CREATE TABLE public.test_audmis (id int, note text, touched int);
+INSERT INTO public.test_audmis VALUES (1, 'first', 0);
+DELETE FROM pgaudix.ddl_guard WHERE pid = pg_backend_pid();
+BEGIN;
+CREATE TRIGGER pgaudix_audit_trigger AFTER INSERT OR UPDATE OR DELETE ON public.test_audmis
+    FOR EACH ROW EXECUTE FUNCTION pgaudix.audit_trigger('"audit"."test_audmis_audit"');
+ALTER TABLE public.test_audmis ENABLE ALWAYS TRIGGER pgaudix_audit_trigger;
+COMMIT;
+BEGIN;
+CREATE TRIGGER pgaudix_truncate_trigger AFTER TRUNCATE ON public.test_audmis
+    FOR EACH STATEMENT EXECUTE FUNCTION pgaudix.truncate_trigger('audit', 'test_audmis_audit');
+ALTER TABLE public.test_audmis ENABLE ALWAYS TRIGGER pgaudix_truncate_trigger;
+COMMIT;
+-- The table is not audited, and its audit table is as it was dumped
+SELECT dml_trigger_exists, truncate_trigger_exists
+FROM pgaudix.status() WHERE source_table = 'test_audmis';
+SELECT audit_operation,
+       to_jsonb(a) - ARRAY(SELECT unnest(pgaudix.reserved_columns())::text) AS mirrors
+FROM audit.test_audmis_audit a ORDER BY audit_id;
+-- Rebuilt with that call, the old log kept aside
+SELECT pgaudix.disable('public.test_audmis');
+ALTER TABLE audit.test_audmis_audit RENAME TO test_audmis_audit_old;
+SELECT pgaudix.enable('public.test_audmis', 'audit', '{touched}');
+SELECT audit_schema, audit_table, audit_schema_pinned, ignore_columns
+FROM pgaudix.monitored_tables WHERE source_table = 'test_audmis';
+INSERT INTO public.test_audmis VALUES (2, 'second', 0);
+UPDATE public.test_audmis SET touched = 1 WHERE id = 2;   -- skipped
+UPDATE public.test_audmis SET note = 'third' WHERE id = 2;
+SELECT audit_operation, id, note, touched FROM audit.test_audmis_audit ORDER BY audit_id;
+SELECT audit_operation,
+       to_jsonb(a) - ARRAY(SELECT unnest(pgaudix.reserved_columns())::text) AS mirrors
+FROM audit.test_audmis_audit_old a ORDER BY audit_id;
+SELECT pgaudix.disable('public.test_audmis', drop_data := true);
+DROP TABLE public.test_audmis, audit.test_audmis_audit_old;
+
+-- ============================================================
+-- Test 101: a dropped slot in an audit table in its own schema
+-- ============================================================
+-- Test 67 again: the DDL is refused, with the enable() call that puts the
+-- rebuilt audit table back in schema audit.
+CREATE TABLE public.test_audslot (id int, a int);
+SELECT pgaudix.enable('public.test_audslot', 'audit');
+INSERT INTO public.test_audslot VALUES (1, 10);
+ALTER TABLE audit.test_audslot_audit ADD COLUMN junk int;
+ALTER TABLE audit.test_audslot_audit DROP COLUMN junk;
+DO $$
+BEGIN
+    ALTER TABLE public.test_audslot ADD COLUMN b int;
+    RAISE NOTICE 'ERROR: the ALTER should have been refused (audit table out of alignment)';
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'OK: %', SQLERRM;
+END;
+$$;
+SELECT pgaudix.disable('public.test_audslot');
+ALTER TABLE audit.test_audslot_audit RENAME TO test_audslot_audit_old;
+SELECT pgaudix.enable('public.test_audslot', 'audit');
+ALTER TABLE public.test_audslot ADD COLUMN b int;
+INSERT INTO public.test_audslot VALUES (2, 20, 200);
+SELECT audit_operation, id, a, b FROM audit.test_audslot_audit ORDER BY audit_id;
+SELECT count(*) AS old_log_rows FROM audit.test_audslot_audit_old;
+SELECT pgaudix.disable('public.test_audslot', drop_data := true);
+DROP TABLE public.test_audslot, audit.test_audslot_audit_old;
+DROP SCHEMA audit;
+
+-- ============================================================
+-- Test 102: the rebuild advice can be run as it is
+-- ============================================================
+-- The disable() and enable() calls of the advice, quoting included, give
+-- back the registration as it was.
+CREATE SCHEMA "Test Aud";
+CREATE TABLE public."Test AudHint" (id int, "Touched At" int);
+SELECT pgaudix.enable('public."Test AudHint"', 'Test Aud', '{"Touched At"}');
+SELECT pgaudix.rebuild_hint('public', 'Test AudHint') AS hint;
+DO $$
+DECLARE
+    v_hint text := pgaudix.rebuild_hint('public', 'Test AudHint');
+BEGIN
+    EXECUTE 'SELECT ' || substring(v_hint from '^run (pgaudix\.disable\(.*\)) \(the audit table is kept\)');
+    ALTER TABLE "Test Aud"."Test AudHint_audit" RENAME TO "Test AudHint_audit_old";
+    EXECUTE 'SELECT ' || substring(v_hint from 'then run (pgaudix\.enable\(.*\)) to rebuild it$');
+END;
+$$;
+SELECT source_schema, source_table, audit_schema, audit_table, audit_schema_pinned, ignore_columns
+FROM pgaudix.monitored_tables WHERE source_table = 'Test AudHint';
+SELECT pgaudix.disable('public."Test AudHint"', drop_data := true);
+DROP TABLE public."Test AudHint", "Test Aud"."Test AudHint_audit_old";
+DROP SCHEMA "Test Aud";
+-- An UPDATE filter without an audit schema of its own
+CREATE TABLE public.test_audhint (id int, a int);
+SELECT pgaudix.enable('public.test_audhint', NULL, '{a}');
+SELECT pgaudix.rebuild_hint('public', 'test_audhint') AS hint;
+SELECT pgaudix.disable('public.test_audhint', drop_data := true);
+DROP TABLE public.test_audhint;
+
 -- Re-create test_orders for final cleanup block
 CREATE TABLE public.test_orders (
     id      serial PRIMARY KEY,

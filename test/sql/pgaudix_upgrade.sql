@@ -1,4 +1,4 @@
--- pgaudix upgrade path: 1.0.0 -> 1.1.0 -> 1.2.0 -> 1.2.1
+-- pgaudix upgrade path: 1.0.0 -> 1.1.0 -> 1.2.0 -> 1.2.1 -> 1.2.2
 
 CREATE EXTENSION pgaudix VERSION '1.0.0';
 
@@ -75,6 +75,17 @@ SELECT attname AS mirror FROM pg_attribute
 WHERE attrelid = 'public.test_upg4_audit'::regclass AND attnum > 0 AND NOT attisdropped
   AND attname <> ALL (pgaudix.reserved_columns())
 ORDER BY attnum;
+-- The same with the audit table in a schema of its own
+CREATE SCHEMA audit;
+CREATE DOMAIN public.test_upg_dom5 AS int;
+CREATE TABLE public.test_upg5 (id int, d public.test_upg_dom5, note text);
+SELECT pgaudix.enable('public.test_upg5', 'audit');
+INSERT INTO public.test_upg5 VALUES (1, 42, 'first');
+DROP DOMAIN public.test_upg_dom5 CASCADE;
+SELECT attname AS mirror FROM pg_attribute
+WHERE attrelid = 'audit.test_upg5_audit'::regclass AND attnum > 0 AND NOT attisdropped
+  AND attname <> ALL (pgaudix.reserved_columns())
+ORDER BY attnum;
 
 -- 1.2.0 -> 1.2.1
 ALTER EXTENSION pgaudix UPDATE TO '1.2.1';
@@ -85,8 +96,19 @@ WHERE attrelid = 'public.test_upg4_audit'::regclass AND attnum > 0 AND NOT attis
 ORDER BY attnum;
 INSERT INTO public.test_upg4 VALUES (2, 'second');
 SELECT audit_operation, id, note FROM public.test_upg4_audit ORDER BY audit_id;
+SELECT attname AS mirror FROM pg_attribute
+WHERE attrelid = 'audit.test_upg5_audit'::regclass AND attnum > 0 AND NOT attisdropped
+  AND attname <> ALL (pgaudix.reserved_columns())
+ORDER BY attnum;
+INSERT INTO public.test_upg5 VALUES (2, 'second');
+SELECT audit_operation, id, note FROM audit.test_upg5_audit ORDER BY audit_id;
 
--- The upgraded catalog matches a fresh 1.2.1 install
+-- 1.2.1 -> 1.2.2: the rebuild advice keeps the audit schema
+ALTER EXTENSION pgaudix UPDATE TO '1.2.2';
+SELECT extversion FROM pg_extension WHERE extname = 'pgaudix';
+SELECT pgaudix.rebuild_hint('public', 'test_upg5') AS hint;
+
+-- The upgraded catalog matches a fresh 1.2.2 install
 REVOKE EXECUTE ON FUNCTION pgaudix.enable(regclass) FROM pgaudix_test_upg;
 REVOKE EXECUTE ON FUNCTION pgaudix.enable(regclass, name) FROM pgaudix_test_upg;
 CREATE TEMP TABLE upgraded AS
@@ -108,8 +130,10 @@ SELECT pgaudix.disable('test_upg_src.test_upg', drop_data := true);
 SELECT pgaudix.disable('public.test_upg2', drop_data := true);
 SELECT pgaudix.disable('public.test_upg3', drop_data := true);
 SELECT pgaudix.disable('public.test_upg4', drop_data := true);
-DROP TABLE test_upg_src.test_upg, public.test_upg2, public.test_upg3, public.test_upg4;
-DROP SCHEMA test_upg_src, test_upg_aud;
+SELECT pgaudix.disable('public.test_upg5', drop_data := true);
+DROP TABLE test_upg_src.test_upg, public.test_upg2, public.test_upg3, public.test_upg4,
+           public.test_upg5;
+DROP SCHEMA test_upg_src, test_upg_aud, audit;
 REVOKE ALL ON SCHEMA pgaudix FROM pgaudix_test_upg;
 DROP EXTENSION pgaudix;
 DROP ROLE pgaudix_test_upg;
